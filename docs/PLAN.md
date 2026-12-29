@@ -63,7 +63,7 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 
 ### M2 — 完整播放体验
 
-**M2-A 已完成**（本轮）：
+**M2-A 代码完成，真机部分验证**（本轮；逐项结果见 [`docs/evidence/README.md`](evidence/README.md)）：
 
 - **安全凭据存储**：Android Keystore 的 AES-GCM 密钥加密连接的记录（`CredentialVault`），
   界面经 host channel 读写（`vault.load` / `vault.save` / `vault.clear`，`nsh.json` 的
@@ -251,9 +251,10 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 | 宿主与 nsh 的耦合 | `apps/android` 通过 `SleeveHost`（同包）用了 nsh 运行时的包内 API，并依赖 `nsh.aar` 的 `classes.jar` 与 nsh 生成的 `libnsh.so` | 两者都钉在 nsh **0.11.1**；升级 nsh 时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh` 里的版本与 sha256，并重跑真机验证 |
 | 官方不支持「AAR 跑 Rust root」 | 文档写明 AAR 只跑 TSX；我们走的是同一个 `NshView.runRustApp` 的公开方法 | 若 nsh 以后阻止这条路，退路是：等 nsh 提供前台服务/原生模块，或把 Media3 播放放进一个原生模块，由 nsh 的 Android 后端调它；界面仍然是全 Rust |
 | 明文 HTTP 的全局开关 | 宿主清单 `usesCleartextTraffic="true"`，`nsh.json` 也开着：app 内所有 `http://` 都放行 | 保留（自建 Sonust 常见形态就是局域网 `http://`，用户明确要求）；`https://` 仍走系统栈与信任库。若要收紧：删掉这两个键，代价是明文流被系统拦下（连接与曲库仍可用，因为那条路是自己发的），并在设置页拒绝 `http://` |
-| 凭据存储 | `data_dir()/sleeve/connection.json`，0600，不在 Keystore 里；宿主侧的流地址里带凭据，只在内存与 MediaItem 里 | M2 换成 Android Keystore（宿主是 Java，`EncryptedSharedPreferences` 可直接用）；当前不进日志、不进仓库、不上界面 |
+| 凭据存储 | 已在 M2-A 换成 Android Keystore AES-GCM（`CredentialVault`），旧明文文件迁移后删除；真机实测 `shared_prefs/sleeve_vault.xml` 只有密文，`grep` 不到 API Key 与地址 | 保持：宿主侧流地址里的凭据仍只在内存与 MediaItem 里 |
 | 「保存并连接」的任务所有权 | 已修（`app_task`），但这是一个容易再犯的坑 | 新增跨屏异步工作时一律走 `app_task`，不加裸 `spawn` |
-| 队列恢复 | `Queue::restore` + `player.hello` 快照有单元测试，**没有**真机走「杀进程后重开」 | M2 补一次真机验证（`adb shell am kill` 后重开看界面是否回到宿主所在曲目） |
+| 队列恢复 | 真机已实测 `am force-stop` 后重开回到同一队列同一首与位置（见 `docs/evidence/m2a-restored-listen.png`）；`am kill`（服务活着）那条路径仍未实测 | M2-B 补 `am kill` 与「重开后按播放从恢复点续播」 |
+| nsh 0.11.1 的 Android 命中偏移 | 实测：带 `padding-top` 的容器里的子按钮，命中区比画面低那份 padding（专辑页「播放」药丸偏 55 px）；改成 `mt_5` 后仍然偏，说明根因在 nsh | M2-B：换不被偏移的排版或升 nsh；先把「播放」「保存并连接」「删除这个歌单」做成可点 |
 | 打断与耳机 | `handleAudioFocus`、`setHandleAudioBecomingNoisy` 都设了（Media3 内建），**没有**在真机上验证来电 / 耳机拔出 | M2 用 `adb shell` 的音频焦点工具或真机手动验证；不行就自己写 `AudioManager` 焦点回调 |
 | 两个 APK 同名 | 两条路径都用 `top.pingfury.sleeve`，互相覆盖安装（数据保留：同一个 debug 签名） | 开发时注意当前装的是哪一个（宿主有 `PlaybackService`，`nsh package` 的没有）；M2 决定是否改包名或只留一条 |
 | nsh 版本漂移 | CLI 与 crates 都固定在 0.11.1 | 升级时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`、本文 §4 与 §3 |

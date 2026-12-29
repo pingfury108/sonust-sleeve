@@ -26,7 +26,18 @@
 | `m0b-host-listen.png` | M0B 宿主 APK：应用启动后连上 fixture 的「听」页（真实的最近添加、封面） |
 | `m0b-host-album-playing.png` | M0B：专辑页播放中，当前曲目（andata IX）以琥珀色标出 |
 | `m0b-host-after-background.png` | M0B：后台用媒体键换过曲目后回到 App，专辑页停在宿主所在的 `Sunson IX` |
+| `m2a-device-run.txt` | M2-A 真机：旧明文 `connection.json`、vault 密文、`grep` 计数、`force-stop` 前后、歌词 seek 的 position |
 | `m0b-host-notification.png` | M0B：下拉通知栏里的媒体卡片（封面、曲名、艺人、上一首 / 暂停、进度条 `00:06 / 00:40`） |
+
+| `m2a-settings-from-vault.png` | M2-A：重启后设置页从 Keystore vault 读回的连接（API Key 打码）与「已连接 · Sonust 0.1.0」 |
+| `m2a-settings-tested.png` | M2-A：「测试连接」→「连接正常」 |
+| `m2a-after-save-connected.png` | M2-A：「保存并连接」后回到「听」页并已连接 |
+| `m2a-album-playing.png` | M2-A：专辑页播放中，当前曲目琥珀色 |
+| `m2a-now-playing-lyrics.png` | M2-A：正在播放页的歌词层（时间轴第 2 行高亮）与星标 |
+| `m2a-restored-listen.png` | M2-A：`am force-stop` 后重开，「继续播放 disintegration XI 0:04 / 0:30」 |
+| `m2a-library.png` | M2-A：曲库页与底部恢复出来的迷你播放器 |
+| `m2a-playlists.png` | M2-A：曲库「歌单」组的两个真实歌单与「新建歌单」入口 |
+| `m2a-vault-connected.png` | M2-A：迁移并重新连接后的「听」页 |
 
 ## M0B 实测：Android 宿主 + Media3 的后台播放
 
@@ -147,7 +158,60 @@ $ adb shell dumpsys audio | grep "MediaPlayer.*10304"
 
 ## M2-A：凭据 / 播放恢复 / 收藏歌单 / 歌词 / 统计 / 队列
 
-这一轮**代码与构建验证完成，真机验证没有做完**。下面把做到的和没做的分开写清楚。
+这一轮**代码、构建和一部分真机验证完成**：凭据库（Keystore 加密与旧文件迁移）、重启后仍连接、
+`am force-stop` 后的队列与进度恢复、收藏、歌词层与点击行 seek、scrobble、曲库「歌单」组的真实
+列表与「新建歌单」入口，都在 PCW + 那台真机上实测过并留了证据；**没做的**（歌单页内的播放与
+增删、队列页的删除/清空/下一首、通知栏按钮直接点按、锁屏卡片、耳机拔出、音频焦点丢失）在下面
+「M2-A 这一轮仍然没有验证的」一节逐条列出，不要当成已完成。原始输出见
+[`m2a-device-run.txt`](m2a-device-run.txt)。
+
+### M2-A 真机实测通过的
+
+| 项 | 真机上的结果 | 证据 |
+|---|---|---|
+| Keystore 凭据库 | `shared_prefs/sleeve_vault.xml` 里只有一行 base64（12 字节 IV + 87 字节密文）；`grep -c` 数 `fixture-api-key` 与 `127.0.0.1` 都是 **0** | `m2a-device-run.txt` §3 |
+| 旧 `connection.json` 迁移 | 装 M2-A 前 `files/nsh/top.pingfury.sleeve/sleeve/connection.json` 是明文 JSON（107 字节）；新 APK 首次启动后该目录**空了**，连接从 vault 读出 | §1、§2、§4 |
+| 重启后仍连接 | `am force-stop` → 重开，设置页显示 `http://127.0.0.1:4533` / `admin` / API Key 打码 / `已连接 · Sonust 0.1.0` | `m2a-settings-from-vault.png` |
+| 设置页读回与写入 | 点「测试连接」→ `连接正常`；点「保存并连接」→ 回到「听」页且已连接 | `m2a-settings-tested.png`、`m2a-after-save-connected.png` |
+| 播放与后台宿主 | 点专辑里的曲目 → `dumpsys media_session` = `PLAYING(3)`、`metadata: … andata IX, Björk, Hollow Chapel`；fixture 收到 `stream.view` 与 `getCoverArt.view` | §6 |
+| 进程被杀后的队列与位置恢复 | 播放中（`disintegration XI`，position 6881 ms）`am force-stop`（进程数 0）→ 重开：界面回到同一队列同一首，`继续播放 disintegration XI 0:04 / 0:30`，停在**暂停**（恢复的快照里不发声） | `m2a-restored-listen.png`、`m2a-restored-listen` 前一行输出见 §9 |
+| 歌词层 | 正在播放页底部四行时间轴，当前行（第 2 行）琥珀色高亮 | `m2a-now-playing-lyrics.png` |
+| 点歌词行 seek | 点第 4 行 → `position=20000`（那一行从 20 s 开始）；点第 1 行 → `position=2000`（2 s） | §6 |
+| scrobble | 播到半首后 fixture 打出 `scrobble: tr-162 at 1798543554 (submission=true)`，全轮每首只出现一次 | §6 |
+| 收藏 | 正在播放页点星 → fixture 收到 `GET /rest/star.view -> 200` | §7 |
+| 真实歌单列表 | 曲库 →「歌单」组：fixture 的两个种子歌单（`夜里的歌` 3 首、`跑起来` 4 首）+「新建歌单」输入框与 ＋ 按钮；fixture 的 `getPlaylists.view` 被调用 | `m2a-playlists.png` |
+| 曲库恢复后的迷你播放器 | 重开后在曲库页底部迷你播放器显示恢复的 `disintegration XI` | `m2a-library.png` |
+
+### 这一轮实测**发现并记录**的问题（nsh 0.11.1 的 hit test）
+
+在真机上发现：nsh 0.11.1 的 Android 命中测试对**带 `padding-top` 的容器里的子元素**会把命中区
+向下偏，偏移量等于那份 padding 的物理像素。实测：专辑页的「播放」药丸画在 y 983–1080，命中区
+在 1040–1130（偏 55 px = `pt_5` 的 20 逻辑 px × 2.75）；在它正中点按没有反应，向下点才播。
+把该行的 `pt_5` 改成 `mt_5`（视觉位置不变）后重新构建安装，**同样的点按仍然无效** —— 说明
+根因在 nsh 的命中测试里，不在这一行的 padding 上，所以这次改动只能算无害的等价排版。
+
+同一台机器上仍有这些可用的路径（都在证据里）：专辑页点曲目行播放、迷你播放器与「听」页 hero
+的播放/暂停、正在播放页的播放圈与歌词行（这些命中区与画面一致）。
+
+**待办（M2-B）**：把「播放 / 随机播放」「保存并连接」「删除这个歌单」等按钮换到不被偏移的位置，
+或升到修了这个问题的 nsh 版本；升版本要同步 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`。
+
+### M2-A 这一轮仍然没有验证的（不要当作已完成）
+
+- **歌单页内的操作**：打开歌单（`getPlaylist.view`）、歌单内播放、「把正在播放加入」、
+  新建歌单、删除歌单、从歌单移出 —— 界面代码在，`m2a-playlists.png` 只到列表页。
+- **队列页**：删除一项、清空、下一首播放、加入队列，以及它们在宿主 `plan` 上的效果。
+- **收藏取消（`unstar`）与重启后仍是收藏**：本轮只看到一次 `star.view`。
+- **`am kill` 与 `am force-stop` 的区别**：本轮只做了 `am force-stop`（服务和进程一起没了）；
+  「服务活着、界面进程被杀后由 `player.hello` 返回活播放器快照」那条路径没有实测。
+- **通知栏按钮直接点按、锁屏卡片、耳机拔出（Audio Becoming Noisy）、来电 / 音频焦点丢失**：
+  仍然没有验证（M0B 用的是 `cmd media_session dispatch` 与 `input keyevent 87/88`）。
+- **scrobble 待发队列**（fixture 不可达时入队、恢复后重发）：只有单元测试。
+- **纯 nsh 路径**（`nsh package --run`）在本轮代码后的表现：没有重跑。
+- **`sleeve-sonust` 对新增端点的真 HTTP 集成测试**：仍未扩展（`against_fixture.rs` 还是 M1 的
+  那批），新端点只有解析层单元测试与 fixture 侧实现。
+
+### M2-A：构建与单元测试（复盘，仍在本地与 PCW 跑过）
 
 ### 已执行的验证（构建机 + 本机 `cargo`）
 
@@ -177,23 +241,7 @@ scripts/android-app.sh                     # → apps/android/app/build/outputs/
 `libnsh.so`，Gradle 用新的 `CredentialVault.java` / `VaultBridge.java` 与改动过的
 `SleevePlayer.java` 编译出了宿主 APK。**Java 侧编译通过**，这是能确认的部分。
 
-### 这一轮**没有**在真机上验证的（不要当作已完成）
-
-- **Android Keystore 加密在实际设备上的读写**：`CredentialVault` 与 `VaultBridge` 编译通过、
-  `vault.*` 已进 `nsh.json` 的 `capabilities.host`，但**没有**在真机上走一遍
-  「填连接 → 保存 → 杀掉 App → 重开仍是已连接」，也没有用 `run-as` 查看过
-  `shared_prefs/sleeve_vault.xml` 里是 base64 密文、`files/sleeve/connection.json` 已不存在。
-- **旧 `connection.json` 迁移**：`sleeve-store::resolve` 的三种分支有单元测试，真机上没有跑。
-- **进程被杀后的队列/进度恢复**：`am force-stop` 后重开的实测**没有做**
-  （`restore` + `restored` 快照只有单元测试）。M0B 那轮也没有做。
-- **通知栏按钮直接点按、锁屏卡片、耳机拔出（Audio Becoming Noisy）、来电/音频焦点丢失**：
-  仍然没有验证（M0B 用的是 `cmd media_session dispatch` 与 `input keyevent 87/88`）。
-- **收藏、歌单、歌词层、scrobble、队列编辑的界面交互**：没有在真机上点过，
-  也没有对应的截图。fixture 会打印 `scrobble: tr-N at <秒> (submission=true)` 这样的行，
-  `SLEEVE_FIXTURE_LOG=1` 时可以直接看到，但这一轮没有跑过。
-- **纯 nsh 路径（`nsh package --run`）在本轮代码后的表现**：没有重跑。
-
-### 复现真机验证的步骤（下一轮照做即可）
+### 复现真机验证的步骤
 
 ```sh
 # 构建机

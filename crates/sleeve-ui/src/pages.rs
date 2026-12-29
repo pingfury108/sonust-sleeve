@@ -1126,12 +1126,12 @@ fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> An
                                 .flex_row()
                                 .items_center()
                                 .gap_3()
-                                .pt_5()
+                                .mt_5()
                                 .child(pill("播放", Icon::Play, play_all))
                                 .child(ghost_pill("把正在播放加入", add_now)),
                         )
                         .child(
-                            view().pt_3().child(
+                            view().mt_3().child(
                                 view()
                                     .flex_row()
                                     .items_center()
@@ -1836,7 +1836,7 @@ fn album_page(state: AppState, detail: Rc<sleeve_core::AlbumDetail>) -> AnyEleme
                                 .flex_row()
                                 .items_center()
                                 .gap_3()
-                                .pt_5()
+                                .mt_5()
                                 .child(pill("播放", Icon::Play, play_all))
                                 .child(ghost_pill("随机播放", shuffle)),
                         ),
@@ -2092,7 +2092,7 @@ pub fn now_playing(state: AppState) -> impl IntoElement {
                             .justify_center()
                             .gap_4()
                             .w_full()
-                            .pt_3()
+                            .mt_3()
                             .child(transport_toggle(state.clone(), Toggle::Shuffle))
                             .child(icon_button(Icon::Prev, {
                                 let state = state.clone();

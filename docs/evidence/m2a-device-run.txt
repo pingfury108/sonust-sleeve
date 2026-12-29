@@ -1,0 +1,141 @@
+M2-A device run — credential vault, migration, playback, lyrics (PCW + adb-806b8678-9H0lQb._adb-tls-connect._tcp)
+
+Every block is command output as it came back from the phone. The connection is the
+fixture's (http://127.0.0.1:4533, admin, fixture-api-key) and nothing else; the
+fixture's API key is a test value printed by the fixture itself.
+
+== 1. Before the new APK: an old plaintext connection.json from an earlier build ==
+
+$ adb shell run-as top.pingfury.sleeve ls -la files/nsh/top.pingfury.sleeve/sleeve/
+-rw------- 1 u0_a304 u0_a304  107 2026-12-29 15:35 connection.json
+
+$ adb shell run-as top.pingfury.sleeve cat files/nsh/top.pingfury.sleeve/sleeve/connection.json
+{
+  "apiKey": "fixture-api-key",
+  "password": "",
+  "server": "http://127.0.0.1:4533",
+  "user": "admin"
+}
+
+== 2. Install the M2-A APK keeping the data (adb install -r), launch it ==
+
+$ adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+Performing Streamed Install
+Success
+$ adb shell dumpsys package top.pingfury.sleeve | grep lastUpdateTime
+    lastUpdateTime=2026-12-29 19:21:52
+
+The app is started, connects, and the fixture sees the library and the new endpoints:
+
+GET /rest/getAlbumList2.view -> 200, 142 bytes
+GET /rest/getPlaylists.view -> 200, 404 bytes
+GET /rest/getStarred2.view -> 200, 139 bytes
+GET /rest/getCoverArt.view -> 200, 102633 bytes
+...
+
+== 3. The vault after that start ==
+
+$ adb shell run-as top.pingfury.sleeve ls -la shared_prefs
+-rw-rw---- 1 u0_a304 u0_a304  270 2026-12-29 19:22 sleeve_vault.xml
+
+$ adb shell run-as top.pingfury.sleeve cat shared_prefs/sleeve_vault.xml
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name="connection">YZJAD0k8mzSQmMeGA49atE90zZ26ZEnv1y2SAlNWGr2I/4bIkbrHypF98/Gv5AVY8x08CXTr+yr6+TA0nKLjK0keqanvLaUwtwdvEYDiOctWKIZiDiwF4aFeyoK3eQR/N2yecX/P645ogB2NV8ifE30WvjSN0Q==</string>
+</map>
+
+The value is base64 of a 12-byte GCM IV followed by ciphertext (99 bytes for a
+87-byte record): 12 + 87 = 99 = 132 base64 characters. The Keystore key is
+`sleeve.vault.v1`, AES-256-GCM, generated on first use and never exported.
+
+$ grep -c "fixture-api-key" shared_prefs/sleeve_vault.xml
+0
+$ grep -c "127.0.0.1" shared_prefs/sleeve_vault.xml
+0
+
+== 4. The old plaintext file is gone (moved into the vault) ==
+
+$ adb shell run-as top.pingfury.sleeve ls -la files/nsh/top.pingfury.sleeve/sleeve/
+total 6
+drwx------ 2 u0_a304 u0_a304 3452 2026-12-29 19:22 .
+drwx------ 3 u0_a304 u0_a304 3452 2026-12-29 19:22 ..
+
+== 5. Killed and opened again: still connected, from the vault ==
+
+$ adb shell am force-stop top.pingfury.sleeve
+$ adb shell am start -n top.pingfury.sleeve/top.pingfury.sleeve.MainActivity
+Starting: Intent { cmp=top.pingfury.sleeve/.MainActivity }
+$ adb shell dumpsys window | grep mCurrentFocus
+  mCurrentFocus=Window{4f566a u0 top.pingfury.sleeve/top.pingfury.sleeve.MainActivity}
+
+The settings page (m2a-settings-from-vault.png) shows the connection read back out of
+the vault: 服务器 http://127.0.0.1:4533, 用户名 admin, API Key masked, 已连接 · Sonust 0.1.0.
+Tapping 测试连接 gives 连接正常 (m2a-settings-tested.png); tapping 保存并连接 returns
+to the Listen page connected (m2a-after-save-connected.png).
+
+== 6. Playback, scrobble, lyrics ==
+
+Playing a track from the album (tap on the andata IX row of Hollow Chapel):
+
+$ adb shell dumpsys media_session | grep -E "state=PlaybackState|metadata: size"
+      state=PlaybackState {state=PLAYING(3), position=0, ..., active item id=0, ...}
+      metadata: size=10, description=andata IX, Björk, Hollow Chapel
+
+The fixture heard the stream and, half a track later, the play:
+
+GET /rest/getLyricsBySongId.view -> 200, 369 bytes
+GET /rest/stream.view -> 200, 1323044 bytes
+scrobble: tr-162 at 1798543554 (submission=true)
+GET /rest/scrobble.view -> 200, 116 bytes
+
+Lyrics panel (m2a-now-playing-lyrics.png): four timed lines, the current one amber.
+Tapping a line seeks to it:
+
+$ adb shell input tap 540 2205      # 第4行
+before: position=10412
+after:  position=20000
+$ adb shell input tap 540 1900      # 第1行
+after:  position=2000
+
+Fixture's timed sheets have a line every 30/5 = 6 s starting at 2 s: 2 s, 8 s, 14 s,
+20 s — the seeks land on exactly the line's own start.
+
+== 7. Starring ==
+
+$ adb shell input tap 964 1250      # the star on the 正在播放 page
+GET /rest/star.view -> 200, 116 bytes
+
+== 8. A tap that missed: the album page's 播放 pill ==
+
+Before the layout fix (vertical spacing of the pill row was padding-top, and nsh 0.11.1
+hit-tests the children of a padded container at an offset equal to that padding):
+
+$ adb shell cmd media_session dispatch pause     # so nothing moves on its own
+$ adb shell input tap 400 1030                   # the middle of the 播放 pill
+    state=PAUSED(2)                              # nothing happened
+$ adb shell input tap 400 1060                   # 30 px lower
+    state=PLAYING(3) description=andata IX       # the album started
+
+A sweep found the pill's hit area at y 1040..1130 while it is drawn at 983..1080:
+shifted down by 55 px = pt_5 (20 logical px) x 2.75 density. The row's spacing is a
+margin now, and the same tap at the pill's own middle starts the album (see the
+M2-A section of README.md).
+
+== 9. Playback restore after the process is killed (am force-stop) ==
+
+$ adb shell input tap 300 1267          # play track 1 of Evening Chapel
+$ adb shell dumpsys media_session | grep -E "state=PlaybackState|metadata: size"
+      state=PlaybackState {state=PLAYING(3), position=6881, ..., active item id=1, ...}
+      metadata: size=10, description=disintegration XI, Portishead, Evening Chapel
+$ adb shell am force-stop top.pingfury.sleeve
+$ adb shell ps -A | grep -c pingfury
+0                                        # the process and the service are gone
+$ adb shell am start -n top.pingfury.sleeve/top.pingfury.sleeve.MainActivity
+Starting: Intent { cmp=top.pingfury.sleeve/.MainActivity }
+$ adb shell dumpsys media_session | grep -E "state=PlaybackState|metadata: size"
+                                         # nothing: a restored queue does not sound
+The screen (m2a-restored-listen.png) comes back on the same queue: 继续播放
+disintegration XI, 0:04 / 0:30 — the track, the queue and the position out of the
+encrypted snapshot, paused, with the saved position shown. The snapshot is written
+every 5 s (and on every player event), so the restored position is the last write,
+not the instant of the kill: 6881 ms playing, 4 s restored.

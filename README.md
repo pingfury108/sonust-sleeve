@@ -40,7 +40,14 @@ nsh.json         应用清单：id top.pingfury.sleeve、根组件 App、主题�
 docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 ```
 
-## 当前状态（M0B）
+## 当前状态（M2-A）
+
+M2-A（Keystore 凭据、跨进程恢复队列与进度、收藏、真实歌单、歌词层、scrobble、队列编辑）的
+代码与构建已完成，真机验证做了其中一部分：凭据加密与迁移、重启仍连接、`am force-stop` 后队列
+与位置恢复、歌词高亮与点击行 seek、scrobble、收藏、曲库「歌单」列表。逐项通过/未通过/未验证见
+[docs/evidence/README.md](docs/evidence/README.md)（真机原始输出在 `docs/evidence/m2a-device-run.txt`）。
+
+### M0B
 
 真机上实测通过（证据与原始输出在 [docs/evidence/README.md](docs/evidence/README.md)）：
 
