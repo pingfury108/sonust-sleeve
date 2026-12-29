@@ -1,0 +1,10 @@
+[package]
+name = "sleeve-core"
+description = "Sleeve's domain model and playback queue, with no UI and no nsh dependency."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]

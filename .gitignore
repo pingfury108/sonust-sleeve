@@ -1,0 +1,6 @@
+.nsh/
+target/
+*.apk
+*.aab
+*.nshpkg
+.DS_Store

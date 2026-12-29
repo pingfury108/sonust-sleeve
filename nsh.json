@@ -1,0 +1,10 @@
+{
+  "name": "Sleeve",
+  "id": "top.pingfury.sleeve",
+  "version": "0.1.0",
+  "build": 1,
+  "rust": "crates/sleeve-ui",
+  "root": "App",
+  "theme": "theme.json",
+  "appearance": "dark"
+}
