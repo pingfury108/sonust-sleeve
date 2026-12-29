@@ -4,8 +4,20 @@
 
 Sleeve 是 [Sonust](https://github.com/pingfury108/sonust) 音乐服务的客户端。它把唱片封面当作主角：3 pt 圆角、发丝线、没有卡片的版面，深色为默认，浅色模式跟随系统。
 
-Sonust 是服务端，本仓库只包含客户端。当前状态是 **M0B：连真实 Sonust、浏览、搜索、点歌，真实出声，并且能后台播放** ——
-在真机上用本地 fixture 服务器实测过（见 [docs/evidence/README.md](docs/evidence/README.md)）。
+Sonust 是服务端，本仓库只包含客户端。当前状态是 **M2-A：凭据进 Android Keystore、队列与进度跨进程恢复、
+收藏 / 歌单 / 歌词 / 播放统计 / 队列编辑**，加上 M0B 已有的后台播放与 M1 的连接、浏览、搜索、点歌、出声。
+真机上的实测结论与未验证项在 [docs/evidence/README.md](docs/evidence/README.md)。
+
+- **凭据**：Sonust 的连接配置由 Android 宿主用 **AES-GCM** 加密后存放，密钥在 **Android Keystore** 里，应用自己
+  也读不出来；界面通过 host channel（`vault.load` / `vault.save` / `vault.clear`）访问，从不见密钥。
+  老版本留在应用私有目录的 `connection.json` 会被迁移进加密存储并删除；加密存储为空或损坏时回退到那个文件，
+  两者都没有就是「还没连接」。没有宿主时（`nsh package` 路径、桌面、测试）仍然用 0600 的私有文件。
+- **播放恢复**：宿主把当前队列（只有曲目元数据，**不含**带凭据的流地址）和位置存进同一份加密存储；
+  进程被杀后再打开，界面回到同一队列、同一首、同一位置，**暂停**着等按下播放。
+- **收藏 / 歌单 / 歌词 / 统计 / 队列**：`sleeve-sonust` 里 `star` / `unstar` / `getStarred2`、
+  `getPlaylists` / `getPlaylist` / `createPlaylist` / `updatePlaylist` / `deletePlaylist`、
+  `getLyricsBySongId`（结构化时间轴，`getLyrics` 作纯文本回退）、`scrobble`；
+  队列的删除、清空、下一首播放、加入队列都在 `sleeve-core` 的 reducer 里，仍然只有一处。
 
 ## 技术路线
 

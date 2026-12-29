@@ -524,4 +524,109 @@ mod tests {
         assert_eq!(album.cover_id, None);
         assert_eq!(album.song_count, 0);
     }
+
+    #[test]
+    fn the_starred_list_reads_both_spellings_and_drops_nameless_rows() {
+        let body = ok(r#""starred2":{"song":[{"id":"tr-1","title":"One"},{"title":"Nameless"}]}"#);
+        let stars = super::starred(&body).unwrap();
+        assert_eq!(stars.len(), 1);
+        assert_eq!(stars[0].id.as_str(), "tr-1");
+
+        // The older spelling of the same list.
+        let legacy = ok(r#""starred":{"song":{"id":"tr-2","title":"Two"}}"#);
+        assert_eq!(super::starred(&legacy).unwrap()[0].id.as_str(), "tr-2");
+        // Nothing starred at all is an empty list, not an error.
+        assert!(
+            super::starred(&ok(r#""version":"1.16.1""#))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn playlists_and_one_playlist_with_its_entries() {
+        let list = ok(concat!(
+            r#""playlists":{"playlist":[{"id":"pl-1","name":"夜里的歌","songCount":3,"owner":"admin"},"#,
+            r#"{"id":"pl-2","name":"跑起来","songCount":1}]}"#
+        ));
+        let playlists = playlists(&list).unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].id.as_str(), "pl-1");
+        assert_eq!(playlists[0].name, "夜里的歌");
+        assert_eq!(playlists[0].song_count, 3);
+        assert_eq!(playlists[0].owner, "admin");
+        assert_eq!(playlists[1].owner, "", "an owner the server left out");
+
+        let one = ok(concat!(
+            r#""playlist":{"id":"pl-1","name":"夜里的歌","songCount":2,"entry":["#,
+            r#"{"id":"tr-1","title":"One"},{"id":"tr-4","title":"Four"}]}"#
+        ));
+        let detail = playlist(&one).unwrap();
+        assert_eq!(detail.playlist.name, "夜里的歌");
+        assert_eq!(detail.tracks.len(), 2);
+        assert_eq!(detail.tracks[1].title, "Four");
+
+        // A playlist without an id is nothing to open.
+        assert_eq!(
+            playlist(&ok(r#""playlist":{"name":"Nameless"}"#))
+                .unwrap_err()
+                .kind(),
+            Kind::Missing
+        );
+    }
+
+    #[test]
+    fn a_timed_lyric_sheet_is_preferred_over_a_plain_one() {
+        let body = ok(concat!(
+            r#""lyricsList":{"structuredLyrics":["#,
+            r#"{"displayArtist":"Björk","displayTitle":"andata","lang":"eng","synced":false,"#,
+            r#""line":[{"value":"plain first"}]},"#,
+            r#"{"displayArtist":"Björk","displayTitle":"andata","lang":"eng","synced":true,"#,
+            r#""line":[{"start":2000,"value":"first"},{"start":6000,"value":"second"}]}]}"#
+        ));
+        let sheet = lyrics_by_song_id(&body).unwrap();
+        assert!(sheet.synced());
+        assert_eq!(sheet.lines.len(), 2);
+        assert_eq!(sheet.lines[0].at_ms, Some(2_000));
+        assert_eq!(sheet.line_at(6_000), Some(1));
+        assert_eq!(sheet.display_artist, "Björk");
+        assert_eq!(sheet.lang, "eng");
+    }
+
+    #[test]
+    fn a_sheet_the_server_called_synced_without_times_is_only_plain_words() {
+        // The server's claim is not the evidence: without `start` there is no
+        // timeline to highlight.
+        let body = ok(concat!(
+            r#""lyricsList":{"structuredLyrics":[{"synced":true,"#,
+            r#""line":[{"value":"one"},{"value":"two"}]}]}"#
+        ));
+        let sheet = lyrics_by_song_id(&body).unwrap();
+        assert!(!sheet.synced());
+        assert_eq!(sheet.line_at(9_000), None);
+        assert_eq!(sheet.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn no_lyrics_is_an_empty_sheet_rather_than_an_error() {
+        let empty_list = ok(r#""lyricsList":{"structuredLyrics":[]}"#);
+        assert!(lyrics_by_song_id(&empty_list).unwrap().is_empty());
+        // The older endpoint says "nothing" by leaving the object out.
+        assert!(lyrics(&ok(r#""version":"1.16.1""#)).unwrap().is_empty());
+
+        let plain = ok(r#""lyrics":{"artist":"Björk","title":"andata","value":"一行\n又一行"}"#);
+        let sheet = lyrics(&plain).unwrap();
+        assert!(!sheet.synced(), "getLyrics has no timing at all");
+        assert_eq!(sheet.lines.len(), 2);
+        assert_eq!(sheet.display_title, "andata");
+    }
+
+    #[test]
+    fn a_response_that_only_says_ok_reads_as_ok_and_a_refusal_does_not() {
+        // `ok` is this module's test helper above; the parser's own `ok` is
+        // `parse::ok`, and it is what a `star` or a `scrobble` is read with.
+        assert!(super::ok(&ok(r#""version":"1.16.1""#)).is_ok());
+        let refused = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"not found"}}}"#;
+        assert_eq!(super::ok(refused).unwrap_err().kind(), Kind::NotFound);
+    }
 }

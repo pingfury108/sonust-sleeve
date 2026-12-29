@@ -63,9 +63,32 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 
 ### M2 — 完整播放体验
 
-- 歌词（逐行、翻译）、播放队列编辑、下载与离线、音质 / 输出设置（在设置页，不在主界面）。
-- 通知与锁屏完善（自定义按钮与点击行为），被来电 / 导航打断后的恢复策略。
-- 凭据从「私有目录 0600」升级到 Android Keystore（或 nsh 提供的等价安全存储）。
+**M2-A 已完成**（本轮）：
+
+- **安全凭据存储**：Android Keystore 的 AES-GCM 密钥加密连接的记录（`CredentialVault`），
+  界面经 host channel 读写（`vault.load` / `vault.save` / `vault.clear`，`nsh.json` 的
+  `capabilities.host` 已声明）；旧 `connection.json` 迁移后删除。决策逻辑在 `sleeve-store`
+  的 `resolve` / `encode` / `decode`，纯 Rust 可测。
+- **播放恢复**：宿主把队列（**仅元数据**：id、标题、艺人、专辑、封面 id、时长、可播标记）
+  与位置、repeat、shuffle 写进同一份加密存储；进程被杀后 `player.hello` 把这份记录当作
+  `restored` 快照交回，界面恢复队列与位置并停在**暂停**；下一次 plan 携带曲目并 seek 到恢复点。
+- **收藏与歌单**：`star` / `unstar` / `getStarred2`、`getPlaylists` / `getPlaylist` /
+  `createPlaylist` / `updatePlaylist` / `deletePlaylist`；正在播放页与歌单页可收藏（乐观更新，
+  服务器拒绝则回退），曲库「歌单」分组接真实列表，可新建歌单、点开歌单播放、把正在播放加入、
+  删歌单里的曲目、删歌单。
+- **歌词**：`getLyricsBySongId`（结构化时间轴）＋ `getLyrics`（纯文本回退）；正在播放页的歌词层
+  只在**有时间轴**时高亮当前行、点行 seek，纯文本不假装同步，没有歌词时安静提示。
+- **播放统计**：达到阈值（一半时长，最多 4 分钟）报一次 `scrobble`，每首一次；
+  失败进 `Outbox`（写在加密存储里），服务器再次可用时补报，最多 3 次后放弃。
+- **队列编辑**：`Queue::remove` / `clear` / `play_next` / `add` 全在 reducer 里，队列页可删除、
+  清空、下一首播放、加入队列。
+
+**M2-B 还没做**：
+
+- 歌词翻译、逐字、全屏歌词页与滚动跟随；
+- 专辑页 / 曲库 / 搜索的曲目行内收藏按钮（目前收藏在正在播放页、队列当前行、歌单页）；
+- 下载与离线、音质 / 输出设置（在设置页，不在主界面）；
+- 通知与锁屏完善（自定义按钮与点击行为），被来电 / 导航打断后的恢复策略；
 - 把 `nsh package` 那条路径收敛或明确标注为开发用（见 §2.1）。
 
 ### M3 — 打磨

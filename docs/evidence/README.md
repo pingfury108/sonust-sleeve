@@ -144,3 +144,73 @@ $ adb shell dumpsys audio | grep "MediaPlayer.*10304"
 - 正在播放页的进度截图（自动化没稳定点进那个页面）。
 - 后台 / 息屏继续播放、锁屏控制 —— **这两项在 M0B 补上了**（见上面）。
 - 搜索页、迷你播放器的进度线、封面在 UI 上的实际渲染：请求发出去了，画面没有逐张核对。
+
+## M2-A：凭据 / 播放恢复 / 收藏歌单 / 歌词 / 统计 / 队列
+
+这一轮**代码与构建验证完成，真机验证没有做完**。下面把做到的和没做的分开写清楚。
+
+### 已执行的验证（构建机 + 本机 `cargo`）
+
+```sh
+cargo fmt --all --check                    # 干净
+cargo check --workspace --all-targets      # 无警告
+cargo test --workspace                     # 154 项通过
+#   sleeve-core 57、sleeve-fixture 20、sleeve-sonust 38 + 9（对 fixture 的真 HTTP）、
+#   sleeve-store 11、sleeve-ui 19
+nsh check                                  # ✓ Checked sleeve-ui
+scripts/android-app.sh                     # → apps/android/app/build/outputs/apk/debug/app-debug.apk (37 MB)
+```
+
+新增覆盖：
+
+| 覆盖 | 在哪 |
+|---|---|
+| 凭据编码/解码、迁移决策（vault 优先明显、旧文件迁移、空或损坏的 vault 回退、vault 有记录则删明文文件） | `sleeve-store` 4 项 |
+| 队列编辑：删除当前/其他行、不可播行、repeat 与 shuffle 下的不变量、清空、下一首播放、加入队列 | `sleeve-core` 11 项 |
+| 歌词：时间轴高亮、纯文本不高亮、半时间轴视为纯文本、空表 | `sleeve-core` 4 项 |
+| scrobble：阈值（一半时长、上限 4 分钟）、outbox 的去重/重试/放弃/存盘 | `sleeve-core` 6 项 |
+| 新端点的解析：starred（两种拼写）、playlists/playlist、歌词（时间轴/纯文本/无）、只有 ok 的响应 | `sleeve-sonust` 6 项 |
+| vault 的 host channel 协议形状 | `sleeve-ui` host |
+| 恢复快照（`restored` 快照带回队列与位置、待 seek 的位置）与「清除连接」两步确认 | `sleeve-ui` state |
+
+`scripts/android-app.sh` 这一步确实打出了 APK：`nsh package` 编出了含本轮 Rust 代码的
+`libnsh.so`，Gradle 用新的 `CredentialVault.java` / `VaultBridge.java` 与改动过的
+`SleevePlayer.java` 编译出了宿主 APK。**Java 侧编译通过**，这是能确认的部分。
+
+### 这一轮**没有**在真机上验证的（不要当作已完成）
+
+- **Android Keystore 加密在实际设备上的读写**：`CredentialVault` 与 `VaultBridge` 编译通过、
+  `vault.*` 已进 `nsh.json` 的 `capabilities.host`，但**没有**在真机上走一遍
+  「填连接 → 保存 → 杀掉 App → 重开仍是已连接」，也没有用 `run-as` 查看过
+  `shared_prefs/sleeve_vault.xml` 里是 base64 密文、`files/sleeve/connection.json` 已不存在。
+- **旧 `connection.json` 迁移**：`sleeve-store::resolve` 的三种分支有单元测试，真机上没有跑。
+- **进程被杀后的队列/进度恢复**：`am force-stop` 后重开的实测**没有做**
+  （`restore` + `restored` 快照只有单元测试）。M0B 那轮也没有做。
+- **通知栏按钮直接点按、锁屏卡片、耳机拔出（Audio Becoming Noisy）、来电/音频焦点丢失**：
+  仍然没有验证（M0B 用的是 `cmd media_session dispatch` 与 `input keyevent 87/88`）。
+- **收藏、歌单、歌词层、scrobble、队列编辑的界面交互**：没有在真机上点过，
+  也没有对应的截图。fixture 会打印 `scrobble: tr-N at <秒> (submission=true)` 这样的行，
+  `SLEEVE_FIXTURE_LOG=1` 时可以直接看到，但这一轮没有跑过。
+- **纯 nsh 路径（`nsh package --run`）在本轮代码后的表现**：没有重跑。
+
+### 复现真机验证的步骤（下一轮照做即可）
+
+```sh
+# 构建机
+export ANDROID_HOME=$HOME/Android/Sdk
+scripts/android-app.sh --install
+
+# fixture（明文 HTTP）＋ 端口转发
+SLEEVE_FIXTURE_LOG=1 ./target/release/sleeve-fixture --bind 127.0.0.1:4533
+adb reverse tcp:4533 tcp:4533
+
+# 1) 设置页填 http://127.0.0.1:4533 / admin / fixture-api-key → 保存并连接
+# 2) 凭据落在加密存储：应看不到明文
+adb shell run-as top.pingfury.sleeve ls -l files/sleeve      # 期望：没有 connection.json
+adb shell run-as top.pingfury.sleeve cat shared_prefs/sleeve_vault.xml   # 期望：base64 密文
+# 3) 播放一首 → 等过半 → fixture 日志出现 scrobble 行
+# 4) 恢复：杀掉进程再打开，界面应回到同一队列同一首、停在暂停、位置为杀进程前
+adb shell am force-stop top.pingfury.sleeve
+adb shell am start -n top.pingfury.sleeve/top.pingfury.sleeve.MainActivity
+# 5) 收藏 / 歌单 / 歌词 / 队列编辑：曲库→歌单→打开→播放；正在播放页看歌词层与星标
+```
