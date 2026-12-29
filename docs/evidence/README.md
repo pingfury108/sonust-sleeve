@@ -9,7 +9,10 @@
 
 - **M0B（后台播放、通知、媒体键）已验证**：见下面「M0B 实测」。
 - **M1（连接、浏览、点歌、流式出声）已验证**：见「M1 实测」。
-- 每一节末尾的「未验证」都是真的没测，不要当成已完成。
+- **M2-A 部分验证**：凭据库与迁移、`force-stop` 后恢复、歌词与点击 seek、scrobble、收藏、
+  歌单列表与歌单页、「播放」药丸的命中（第二轮修好并复测）—— 见「M2-A」两节。
+- 每一节末尾的「未验证」都是真的没测，不要当成已完成。M2-A 的第二轮在 PCW 失联时中断，
+  没做成的项在那一节末尾逐条列着。
 
 ## 文件
 
@@ -27,6 +30,7 @@
 | `m0b-host-album-playing.png` | M0B：专辑页播放中，当前曲目（andata IX）以琥珀色标出 |
 | `m0b-host-after-background.png` | M0B：后台用媒体键换过曲目后回到 App，专辑页停在宿主所在的 `Sunson IX` |
 | `m2a-device-run.txt` | M2-A 真机：旧明文 `connection.json`、vault 密文、`grep` 计数、`force-stop` 前后、歌词 seek 的 position |
+| `m2a2-hit-test-run.txt` | M2-A 第二轮真机：歌单页打开与「播放」、专辑页「播放」药丸的正中与上边缘点按、退出应用后后台播放继续；末尾列出 PCW 失联后没做成的项 |
 | `m0b-host-notification.png` | M0B：下拉通知栏里的媒体卡片（封面、曲名、艺人、上一首 / 暂停、进度条 `00:06 / 00:40`） |
 
 | `m2a-settings-from-vault.png` | M2-A：重启后设置页从 Keystore vault 读回的连接（API Key 打码）与「已连接 · Sonust 0.1.0」 |
@@ -38,6 +42,8 @@
 | `m2a-library.png` | M2-A：曲库页与底部恢复出来的迷你播放器 |
 | `m2a-playlists.png` | M2-A：曲库「歌单」组的两个真实歌单与「新建歌单」入口 |
 | `m2a-vault-connected.png` | M2-A：迁移并重新连接后的「听」页 |
+| `m2a-playlist-detail.png` | M2-A 第二轮：从曲库「歌单」点开的歌单页（夜里的歌，3 首；播放 / 把正在播放加入 / 删除这个歌单，行尾 ☆ + ×） |
+| `m2a-album-play-pill.png` | M2-A 第二轮：专辑页（Hollow Chapel）与 y 1055–1130 的「播放」药丸 —— 命中断言用的那一张 |
 
 ## M0B 实测：Android 宿主 + Media3 的后台播放
 
@@ -158,12 +164,12 @@ $ adb shell dumpsys audio | grep "MediaPlayer.*10304"
 
 ## M2-A：凭据 / 播放恢复 / 收藏歌单 / 歌词 / 统计 / 队列
 
-这一轮**代码、构建和一部分真机验证完成**：凭据库（Keystore 加密与旧文件迁移）、重启后仍连接、
+**代码、构建和一部分真机验证完成**：凭据库（Keystore 加密与旧文件迁移）、重启后仍连接、
 `am force-stop` 后的队列与进度恢复、收藏、歌词层与点击行 seek、scrobble、曲库「歌单」组的真实
-列表与「新建歌单」入口，都在 PCW + 那台真机上实测过并留了证据；**没做的**（歌单页内的播放与
-增删、队列页的删除/清空/下一首、通知栏按钮直接点按、锁屏卡片、耳机拔出、音频焦点丢失）在下面
-「M2-A 这一轮仍然没有验证的」一节逐条列出，不要当成已完成。原始输出见
-[`m2a-device-run.txt`](m2a-device-run.txt)。
+列表与「新建歌单」入口，都在 PCW + 那台真机上实测过并留了证据；第二轮又补上了歌单页的打开与
+「播放」、专辑页「播放」药丸的命中复测。**没做的**在下面「M2-A 第二轮：做到哪、没做到哪」一节
+逐条列出，不要当成已完成。原始输出见 [`m2a-device-run.txt`](m2a-device-run.txt) 与
+[`m2a2-hit-test-run.txt`](m2a2-hit-test-run.txt)。
 
 ### M2-A 真机实测通过的
 
@@ -182,47 +188,91 @@ $ adb shell dumpsys audio | grep "MediaPlayer.*10304"
 | 真实歌单列表 | 曲库 →「歌单」组：fixture 的两个种子歌单（`夜里的歌` 3 首、`跑起来` 4 首）+「新建歌单」输入框与 ＋ 按钮；fixture 的 `getPlaylists.view` 被调用 | `m2a-playlists.png` |
 | 曲库恢复后的迷你播放器 | 重开后在曲库页底部迷你播放器显示恢复的 `disintegration XI` | `m2a-library.png` |
 
-### 这一轮实测**发现并记录**的问题（nsh 0.11.1 的 hit test）
+### 命中偏移：nsh 0.11.1 的 hit test（第二轮已修好，真机复测过）
 
-在真机上发现：nsh 0.11.1 的 Android 命中测试对**带 `padding-top` 的容器里的子元素**会把命中区
-向下偏，偏移量等于那份 padding 的物理像素。实测：专辑页的「播放」药丸画在 y 983–1080，命中区
-在 1040–1130（偏 55 px = `pt_5` 的 20 逻辑 px × 2.75）；在它正中点按没有反应，向下点才播。
-把该行的 `pt_5` 改成 `mt_5`（视觉位置不变）后重新构建安装，**同样的点按仍然无效** —— 说明
-根因在 nsh 的命中测试里，不在这一行的 padding 上，所以这次改动只能算无害的等价排版。
+第一轮实测到的：nsh 0.11.1 的 Android 命中测试对**带 padding 的容器里的直接子按钮**会把命中区
+偏开，偏移量等于那份 padding 的物理像素。当时专辑页的「播放」药丸画在 y 983–1080、命中区在
+1040–1130（偏 55 px = `pt_5` 的 20 逻辑 px × 2.75），正中点按没反应。
 
-同一台机器上仍有这些可用的路径（都在证据里）：专辑页点曲目行播放、迷你播放器与「听」页 hero
-的播放/暂停、正在播放页的播放圈与歌词行（这些命中区与画面一致）。
+**结论（第二轮）**：把那份 padding 从容器移到它自己/子元素的 margin（`pt_5` → `mt_5`，
+视觉位置完全不变）之后，偏移就没了 —— 真机复测见 [`m2a2-hit-test-run.txt`](m2a2-hit-test-run.txt)：
 
-**待办（M2-B）**：把「播放 / 随机播放」「保存并连接」「删除这个歌单」等按钮换到不被偏移的位置，
-或升到修了这个问题的 nsh 版本；升版本要同步 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`。
+| 按钮 | 点在哪 | 结果 |
+|---|---|---|
+| 歌单页「播放」药丸 | 画面正中 (340, 1037) | `PLAYING(3)`，metadata `andata I`（该歌单第一首），fixture `stream.view` 200 |
+| 专辑页「播放」药丸 | 画面正中 (398, 1092) | metadata 从 `andata II` 变成 `andata IX`（该专辑第一首） |
+| 专辑页「播放」药丸 | 画面上边缘 +7 px (398, 1062) | 队列回到 `andata IX` `position=0` —— 没有残留偏移 |
 
-### M2-A 这一轮仍然没有验证的（不要当作已完成）
+`m2a-album-play-pill.png` 是那一次的专辑页（药丸 y 1055–1130），`m2a-playlist-detail.png` 是歌单页
+（封面、3 首、播放 / 把正在播放加入 / 删除这个歌单，行尾 ☆ + ×）。
 
-- **歌单页内的操作**：打开歌单（`getPlaylist.view`）、歌单内播放、「把正在播放加入」、
-  新建歌单、删除歌单、从歌单移出 —— 界面代码在，`m2a-playlists.png` 只到列表页。
+**为什么没有升 nsh**（查过再决定的，不是没查）：
+
+- crates.io 上 `nsh-core` / `nsh-platform-android` 最新仍是 **0.11.1**（2026-12-26）；稳定版没有
+  更新的。
+- GitHub 的 nightly 是 `2026-12-29 (152dd30)`，比 0.11.1 多 913 个提交。把它和 v0.11.1 逐文件比：
+  `nsh-platform-android` 的 460 个文件里 89 个改过、137 个新增，**`Box.java` / `Mounter.java` /
+  `TouchTracker.java` / `Node.java` 里没有任何一处是关于 padding 与命中区的**。唯一相关的
+  `73735c3 android: Place touches and the mouse in transformed views (#8713)` 说的是**被缩放或旋转
+  的视图**里触摸坐标要逆变换（我们这两个页面没有缩放/旋转）。
+- 而且 nightly 的 CLI 会把应用 crate 里的 `nsh-core = "0.11.1"` 改指到它自己的 git 提交
+  （`crates/nsh-cli/src/rust_app/crates.rs` 的 `Nsh::Nightly(rev)`），也就是升 CLI 会连 Rust 侧的
+  nsh 一起换成 git 版本，`Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh` 的 sha256、构建机与
+  本机都要同时改 —— 为了一个没有证据表明被修的问题不值得。
+
+于是：**nsh 仍固定在 0.11.1**，命中问题在排版层面解决，规则写进代码注释与
+`docs/PLAN.md` §4：**容器自己不带 padding 去装可点的子元素**（要内侧留白就用容器自己的
+margin，或子元素的 margin）。
+
+第二轮据此把剩下 5 处同样的形状也改了（三个页头 `chevron` 返回按钮：专辑 / 歌单 / 设置；
+设置页「测试连接」那一行与「保存并连接」药丸；曲库页头的齿轮 `page_head`）。**这 5 处改完
+之后没有在真机上重新点过** —— PCW 在重建时失联了，见下一节。
+
+### M2-A 第二轮：做到哪、没做到哪
+
+**真机上新确认的**（APK 是 851cc02 那一版构建）：歌单页从曲库「歌单」点开
+（`getPlaylist.view`，`m2a-playlist-detail.png`）、歌单页「播放」药丸播放歌单第一首、
+专辑页「播放」药丸在正中与上边缘都能点、`input keyevent 4` 退出应用后后台播放继续
+（`m2a2-hit-test-run.txt` §1–§3）。
+
+**本地做完并测过的**：
+
+- `sleeve-sonust/tests/against_fixture.rs` 补上了新端点的真 HTTP 集成测试（真 TCP、真 fixture）：
+  `star` / `unstar` / `getStarred2`、`getPlaylists` / `getPlaylist` / `createPlaylist` /
+  `updatePlaylist`（加曲 + 删曲 + 改名）/ `deletePlaylist`、`getLyricsBySongId`（时间轴 / 纯文本 /
+  没有）与 `getLyrics` 回退、`scrobble`（`submission=true` 记账、`false` 不计、不存在的歌拒绝）。
+  **9 → 13 项**，全部通过。
+- 曲库「歌曲」、搜索结果、专辑页的每一行都加了星标与「加入队列」两个按钮
+  （`widgets::track_row` 现在收 `actions`，歌单页复用同一个 `track_actions`）。
+
+**仍然没有验证的（不要当作已完成）**：
+
+- **歌单页内的其余操作**：播放歌单里的某一首、把正在播放加入、从歌单移出、新建歌单、删除歌单。
 - **队列页**：删除一项、清空、下一首播放、加入队列，以及它们在宿主 `plan` 上的效果。
-- **收藏取消（`unstar`）与重启后仍是收藏**：本轮只看到一次 `star.view`。
-- **`am kill` 与 `am force-stop` 的区别**：本轮只做了 `am force-stop`（服务和进程一起没了）；
-  「服务活着、界面进程被杀后由 `player.hello` 返回活播放器快照」那条路径没有实测。
-- **通知栏按钮直接点按、锁屏卡片、耳机拔出（Audio Becoming Noisy）、来电 / 音频焦点丢失**：
-  仍然没有验证（M0B 用的是 `cmd media_session dispatch` 与 `input keyevent 87/88`）。
+- **收藏的取消（`unstar`）、重启后仍是收藏、服务器拒绝时的回滚**，以及这一轮新加的
+  行内星标 / 加入队列按钮。
+- 这一轮改过 padding 的 5 处按钮（三个页头返回、测试连接、保存并连接、曲库齿轮）在真机上的命中。
+- **`am kill` 与 `am force-stop` 的区别**：只做过 `am force-stop`（服务和进程一起没了）。
+- **通知栏按钮直接点按、锁屏卡片、耳机拔出（Audio Becoming Noisy）、来电 / 音频焦点丢失**。
 - **scrobble 待发队列**（fixture 不可达时入队、恢复后重发）：只有单元测试。
-- **纯 nsh 路径**（`nsh package --run`）在本轮代码后的表现：没有重跑。
-- **`sleeve-sonust` 对新增端点的真 HTTP 集成测试**：仍未扩展（`against_fixture.rs` 还是 M1 的
-  那批），新端点只有解析层单元测试与 fixture 侧实现。
+- **纯 nsh 路径**（`nsh package --run`）在 M2-A 代码后的表现。
 
-### M2-A：构建与单元测试（复盘，仍在本地与 PCW 跑过）
+原因是 **PCW 在第二轮中途失联**：TCP 能连上、ssh 不回 banner，Ping 通但有抖动；重建这一轮代码
+的那次 `scripts/android-app.sh` 跑到 10 分钟超时之后就再也连不上了。所以第二轮的新代码没有
+进过新的 APK，上面「本地做完」的这两条都还没在手机上出现过。
 
-### 已执行的验证（构建机 + 本机 `cargo`）
+### M2-A：构建与单元测试（第二轮的数目）
+
+### 已执行的验证（本机 `cargo` + 第一轮的构建机）
 
 ```sh
 cargo fmt --all --check                    # 干净
 cargo check --workspace --all-targets      # 无警告
-cargo test --workspace                     # 154 项通过
-#   sleeve-core 57、sleeve-fixture 20、sleeve-sonust 38 + 9（对 fixture 的真 HTTP）、
+cargo test --workspace                     # 158 项通过
+#   sleeve-core 57、sleeve-fixture 20、sleeve-sonust 38 + 13（对 fixture 的真 HTTP）、
 #   sleeve-store 11、sleeve-ui 19
 nsh check                                  # ✓ Checked sleeve-ui
-scripts/android-app.sh                     # → apps/android/app/build/outputs/apk/debug/app-debug.apk (37 MB)
+scripts/android-app.sh                     # 第一轮在 PCW 上出过 APK（37 MB）；第二轮这次没跑完
 ```
 
 新增覆盖：
@@ -234,12 +284,14 @@ scripts/android-app.sh                     # → apps/android/app/build/outputs/
 | 歌词：时间轴高亮、纯文本不高亮、半时间轴视为纯文本、空表 | `sleeve-core` 4 项 |
 | scrobble：阈值（一半时长、上限 4 分钟）、outbox 的去重/重试/放弃/存盘 | `sleeve-core` 6 项 |
 | 新端点的解析：starred（两种拼写）、playlists/playlist、歌词（时间轴/纯文本/无）、只有 ok 的响应 | `sleeve-sonust` 6 项 |
+| **新端点的真 HTTP**：star/unstar/getStarred2（顺序、整条曲目、不存在拒绝）、getPlaylists/getPlaylist、createPlaylist（带曲）、updatePlaylist（一次请求里删 + 加、改名）、deletePlaylist（之后 404）、getLyricsBySongId（时间轴 / 纯文本 / 没有）、getLyrics 回退、scrobble（`submission` 真假、不存在的歌拒绝） | `sleeve-sonust` 集成测试 4 项（9 → 13） |
 | vault 的 host channel 协议形状 | `sleeve-ui` host |
 | 恢复快照（`restored` 快照带回队列与位置、待 seek 的位置）与「清除连接」两步确认 | `sleeve-ui` state |
 
-`scripts/android-app.sh` 这一步确实打出了 APK：`nsh package` 编出了含本轮 Rust 代码的
+`scripts/android-app.sh` 第一轮在 PCW 上打出过 APK：`nsh package` 编出了含 M2-A Rust 代码的
 `libnsh.so`，Gradle 用新的 `CredentialVault.java` / `VaultBridge.java` 与改动过的
-`SleevePlayer.java` 编译出了宿主 APK。**Java 侧编译通过**，这是能确认的部分。
+`SleevePlayer.java` 编译出了宿主 APK。**第二轮的新改动（行内星标 / 加入队列、5 处 padding →
+margin）还没有进过 APK**：那次构建在 PCW 失联时超时了。
 
 ### 复现真机验证的步骤
 

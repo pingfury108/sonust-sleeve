@@ -44,8 +44,15 @@ docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 
 M2-A（Keystore 凭据、跨进程恢复队列与进度、收藏、真实歌单、歌词层、scrobble、队列编辑）的
 代码与构建已完成，真机验证做了其中一部分：凭据加密与迁移、重启仍连接、`am force-stop` 后队列
-与位置恢复、歌词高亮与点击行 seek、scrobble、收藏、曲库「歌单」列表。逐项通过/未通过/未验证见
-[docs/evidence/README.md](docs/evidence/README.md)（真机原始输出在 `docs/evidence/m2a-device-run.txt`）。
+与位置恢复、歌词高亮与点击行 seek、scrobble、收藏、曲库「歌单」列表与歌单页本身。逐项
+通过 / 未验证见 [docs/evidence/README.md](docs/evidence/README.md)（原始输出在
+`docs/evidence/m2a-device-run.txt` 与 `docs/evidence/m2a2-hit-test-run.txt`）。
+
+nsh 仍固定在 **0.11.1**：这一版在 Android 上会把「带 padding 的容器里的直接子按钮」的命中区偏开
+一个 padding 的距离，但升级解决不了它（crates.io 上没有更新的版本，nightly 的 Android 运行时
+在 padding 与命中区上一处都没改，而且 nightly 会把 crate 改指到 git 提交）——所以改在排版上：
+**容器自己不带 padding 去装可点的子元素**，要内侧留白就用 margin。细节见
+`docs/PLAN.md` §4 与 `docs/evidence/README.md` 的「命中偏移」一节。
 
 ### M0B
 
@@ -131,8 +138,8 @@ nsh --version   # nsh 0.11.1
 ```sh
 cargo check --workspace --all-targets
 cargo test --workspace
-# sleeve-core 35、sleeve-fixture 20、sleeve-sonust 32 + 9（对 fixture 的真 HTTP）、
-# sleeve-store 7、sleeve-ui 15 —— 共 118 项
+# sleeve-core 57、sleeve-fixture 20、sleeve-sonust 38 + 13（对 fixture 的真 HTTP）、
+# sleeve-store 11、sleeve-ui 19 —— 共 158 项
 nsh check                                  # 校验 nsh.json / capabilities 与 Rust crate
 ```
 

@@ -1,0 +1,88 @@
+M2-A round 2 · the nsh hit test on the device
+=============================================
+
+Build machine: PCW. Phone: adb-806b8678-9H0lQb._adb-tls-connect._tcp (1080×2400, density 440 →
+2.75 px per pt). Server: the repository's own fixture, plain HTTP through `adb reverse`:
+
+    SLEEVE_FIXTURE_LOG=1 ./target/release/sleeve-fixture --bind 127.0.0.1:4533 --audio-secs 30
+    adb reverse tcp:4533 tcp:4533
+
+The APK under test was the one built from 851cc02 (installed 2026-12-29 19:39) — the commit whose
+only UI change was `pt_5` → `mt_5` on the two pill rows and the now playing transport row. This
+round's own code (row stars and queue adds in the library / search / album lists, and the same
+padding → margin change on the three page heads, the settings rows and `page_head`) had been
+written but not yet built when PCW went away — see "what this run did not get to" at the end.
+
+## 1. The playlist page opens, and its 播放 pill plays
+
+The library's 「歌单」 group lists the fixture's two seed playlists (`夜里的歌` 3 首, `跑起来`
+4 首). Tapping the first row (400, 830):
+
+    fixture: GET /rest/getPlaylist.view -> 200, 1173 bytes
+             GET /rest/getCoverArt.view -> 200, 922218 bytes
+    screenshot: m2a-playlist-detail.png
+                → cover, 夜里的歌 / 3 首, 播放 (amber pill) + 把正在播放加入 (hairline pill),
+                  删除这个歌单, and the three tracks, each with ☆ + ×
+
+Tapping the 播放 pill at its **visual centre** (340, 1037):
+
+    $ adb shell dumpsys media_session | grep -E "state=PlaybackState|metadata: size"
+          state=PlaybackState {state=PLAYING(3), position=4655, buffered position=28355, …}
+          metadata: size=10, description=andata I, 坂本龍一, Slow Harbor
+    fixture: GET /rest/stream.view -> 200, 1323044 bytes
+             GET /rest/stream.view -> 206, 1117716 bytes, Range: bytes=205328-
+             GET /rest/getCoverArt.view -> 200, 1049236 bytes
+
+`andata I` is the first track of `夜里的歌`, so the pill (and `play_playlist`) worked from a real
+tap at the pill's own position.
+
+## 2. The album page's 播放 pill — the one that was 55 px off in the last round
+
+The album page (`Hollow Chapel`, 8 tracks) drawn at `m2a-album-play-pill.png`: the 播放 pill spans
+y 1055–1130 px, centre (398, 1092).
+
+    before: metadata: size=8, description=andata II, Nils Frahm, Paper Harbor
+    tap (398, 1092)  ← the pill's visual centre
+    after:  state=PlaybackState {state=PLAYING(3), position=0, … active item id=0 …}
+            metadata: size=10, description=andata IX, Björk, Hollow Chapel
+    fixture: GET /rest/stream.view -> 200, 1323044 bytes
+             GET /rest/getCoverArt.view -> 200, 1049236 bytes
+
+`andata IX` is the album's first track: the tap landed on the pill where it is drawn.
+
+The top edge, to rule out a smaller leftover offset (the header above the pill row carries
+`px_4` + `pt_2`, which is 22 px at this density):
+
+    tap (398, 1062)  ← 7 px below the pill's drawn top edge
+    after:  position=0, active item id=0, metadata andata IX (the queue restarted)
+    +4 s:   position=3055, metadata andata IX
+
+So a tap 7 px inside the drawn pill counts, and the padding of the *grandparent* header does not
+shift anything. The 55 px offset measured in the last round is gone.
+
+## 3. Background playback across the app being closed and reopened
+
+`adb shell input keyevent 4` (back) on the playlist page left the app rather than popping the
+route; Android then asked for the notification permission (「是否允许 Sleeve 发送通知」 — the
+reinstall had cleared it). After allowing it and `am start …/.MainActivity`, the 听 page showed
+`正在播放 · Near Light I 0:16 / 0:30` with the queue still running: playback had carried on
+while the UI was gone, which is the M0B behaviour still holding.
+
+## What this run did not get to
+
+PCW stopped answering (TCP connects, ssh banner times out) right after the rebuild for this round's
+code was started, so the rest of the plan was not done on the device. Not verified, and not claimed
+anywhere in the docs:
+
+- 歌单页的其余操作：播放歌单里的某一首、把正在播放加入、从歌单移出、新建歌单、删除歌单
+  （界面与请求都在，`m2a-playlist-detail.png` 只到页面本身）。
+- 队列页：删除一项、清空、下一首播放、加入队列（`enqueue`），以及它们在宿主 `plan` 上的效果。
+- 收藏的取消（`unstar`）、重启后仍是收藏、服务器拒绝时的回滚。
+- 这一轮加的星标与「加入队列」入口（曲库「歌曲」、搜索、专辑页的行内按钮）——代码与单元测试
+  在，没有在真机上点过。
+- 这一轮把页头（专辑 / 歌单 / 设置）、设置页「测试连接」「保存并连接」和曲库页头的齿轮从
+  padding 改成 margin 之后的命中情况：与已经验证的「播放」药丸同一种改法，但这几个按钮本轮
+  没有重新在真机上点过。
+- scrobble 待发队列在 fixture 不可达时的入队与重发。
+- `am kill`（服务还活着）与 `am force-stop` 的区别；通知栏按钮直接点按；锁屏卡片；耳机拔出；
+  音频焦点丢失。

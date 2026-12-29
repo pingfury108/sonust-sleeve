@@ -114,15 +114,20 @@ pub fn shade(index: usize) -> impl Fn() -> AdaptiveColor + 'static {
 }
 
 /// The header of a page: its title, and one quiet action on the right.
+///
+/// The inset is a margin, not padding: nsh 0.11.1's Android hit test places a
+/// pressable child of a padded container a padding's worth away from where it
+/// is drawn, so a container whose children are pressed carries no padding of
+/// its own (see docs/evidence/README.md, "the hit test").
 pub fn page_head(title: &'static str, action: Option<AnyElement>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_3()
-        .px_4()
-        .pt_3()
-        .pb_2p5()
+        .mx_4()
+        .mt_3()
+        .mb_2p5()
         .child(
             text(title)
                 .text_size(px(28.0))
@@ -247,7 +252,8 @@ pub fn album_row(
 }
 
 /// A row of a track list: a 44 pt sleeve, the title over its artist and
-/// album, and the track's length.
+/// album, the track's length, and the row's own actions (the star, adding to
+/// the queue) at the end.
 ///
 /// The virtualized list recycles the cells this makes, so everything that
 /// changes from row to row — including whether the row is the one playing —
@@ -261,6 +267,7 @@ pub fn track_row(
     length: impl IntoReactive<SharedString>,
     playing: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
+    actions: Vec<AnyElement>,
 ) -> impl IntoElement {
     let playing = Rc::new(playing);
     let for_title = {
@@ -289,7 +296,8 @@ pub fn track_row(
         .items_center()
         .gap_2p5()
         .min_h(px(62.0))
-        .px_4()
+        .pl_4()
+        .pr_2()
         .py_2()
         .on_press(press)
         .active(|s| s.bg(move || sleeve().s1))
@@ -322,6 +330,7 @@ pub fn track_row(
                 .text_size(px(12.0))
                 .text_color(move || sleeve().muted),
         )
+        .children(actions)
 }
 
 /// A row's quiet action: a 36 pt press target holding one icon, which can

@@ -63,7 +63,7 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 
 ### M2 — 完整播放体验
 
-**M2-A 代码完成，真机部分验证**（本轮；逐项结果见 [`docs/evidence/README.md`](evidence/README.md)）：
+**M2-A 代码完成，真机部分验证**（逐项结果见 [`docs/evidence/README.md`](evidence/README.md)）：
 
 - **安全凭据存储**：Android Keystore 的 AES-GCM 密钥加密连接的记录（`CredentialVault`），
   界面经 host channel 读写（`vault.load` / `vault.save` / `vault.clear`，`nsh.json` 的
@@ -73,23 +73,30 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
   与位置、repeat、shuffle 写进同一份加密存储；进程被杀后 `player.hello` 把这份记录当作
   `restored` 快照交回，界面恢复队列与位置并停在**暂停**；下一次 plan 携带曲目并 seek 到恢复点。
 - **收藏与歌单**：`star` / `unstar` / `getStarred2`、`getPlaylists` / `getPlaylist` /
-  `createPlaylist` / `updatePlaylist` / `deletePlaylist`；正在播放页与歌单页可收藏（乐观更新，
-  服务器拒绝则回退），曲库「歌单」分组接真实列表，可新建歌单、点开歌单播放、把正在播放加入、
-  删歌单里的曲目、删歌单。
+  `createPlaylist` / `updatePlaylist` / `deletePlaylist`；正在播放页、队列当前行、歌单页、
+  曲库「歌曲」、搜索结果、专辑页的每一行都可收藏并「加入队列」（乐观更新，服务器拒绝则回退）。
+  曲库「歌单」分组接真实列表，可新建歌单、点开歌单播放、把正在播放加入、删歌单里的曲目、
+  删歌单。
 - **歌词**：`getLyricsBySongId`（结构化时间轴）＋ `getLyrics`（纯文本回退）；正在播放页的歌词层
   只在**有时间轴**时高亮当前行、点行 seek，纯文本不假装同步，没有歌词时安静提示。
 - **播放统计**：达到阈值（一半时长，最多 4 分钟）报一次 `scrobble`，每首一次；
   失败进 `Outbox`（写在加密存储里），服务器再次可用时补报，最多 3 次后放弃。
 - **队列编辑**：`Queue::remove` / `clear` / `play_next` / `add` 全在 reducer 里，队列页可删除、
   清空、下一首播放、加入队列。
+- **命中偏移已修**：见 §4 的「命中区与 padding」——排版层面解决，真机复测通过；nsh 仍固定
+  0.11.1（为什么升不了也写在 §4）。
+- **新端点的真 HTTP 集成测试**：`sleeve-sonust/tests/against_fixture.rs` 覆盖 star / unstar /
+  getStarred2、歌单增删改查、歌词（时间轴 / 纯文本 / 没有）、scrobble，全部走真 TCP。
 
 **M2-B 还没做**：
 
 - 歌词翻译、逐字、全屏歌词页与滚动跟随；
-- 专辑页 / 曲库 / 搜索的曲目行内收藏按钮（目前收藏在正在播放页、队列当前行、歌单页）；
 - 下载与离线、音质 / 输出设置（在设置页，不在主界面）；
 - 通知与锁屏完善（自定义按钮与点击行为），被来电 / 导航打断后的恢复策略；
-- 把 `nsh package` 那条路径收敛或明确标注为开发用（见 §2.1）。
+- 把 `nsh package` 那条路径收敛或明确标注为开发用（见 §2.1）；
+- M2-A 真机没走完的那几项（歌单内的增删、队列页的编辑、`unstar` 与重启后仍收藏、
+  scrobble 待发队列重发、`am kill`、通知栏按钮 / 锁屏 / 耳机拔出 / 音频焦点）——
+  逐条列在 `docs/evidence/README.md`「M2-A 第二轮：做到哪、没做到哪」。
 
 ### M3 — 打磨
 
@@ -231,12 +238,28 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 - **列表**：`list(count, |at| row)`，行内容必须是绑定（单元格会被复用）；上万条的信号用
   `signal_with(.., SignalEquals::Never)`，否则每次写入都做 O(n) 比较。
 - **`nsh run` 不监视 `nsh.json`**：改了它要重新起 `nsh run`，或者直接 `nsh package --run`。
+- **命中区与 padding（踩过的坑，真机实测）**：nsh 0.11.1 在 Android 上给一个**带 padding 的容器
+  里的直接子按钮**算出的命中区会偏开一个 padding 的距离（专辑页「播放」药丸画在 y 983–1080、
+  命中区在 1040–1130，偏 55 px = `pt_5` 的 20 逻辑 px × 2.75）。把这个容器的 padding 换成
+  margin（`pt_5` → `mt_5`，视觉位置一模一样）之后偏移就没了：正中与上边缘 +7 px 都能点
+  （`docs/evidence/m2a2-hit-test-run.txt`）。所以**容器自己不带 padding 去装可点的子元素**，
+  留白用容器自己的 margin（`mx_*` / `mt_*`）或子元素的 margin。祖父容器的 padding 不影响
+  —— 药丸行在 `px_4().pt_2()` 的页头里，命中与画面一致。
+- **这个偏移没法靠升 nsh 解决（查过）**：crates.io 上 `nsh-core` / `nsh-platform-android` 最新仍是
+  0.11.1；GitHub nightly `2026-12-29 (152dd30)` 比 v0.11.1 多 913 个提交，
+  `nsh-platform-android` 460 个文件里改了 89 个、新增 137 个，但 `Box.java` / `Mounter.java` /
+  `TouchTracker.java` / `Node.java` 中没有一处与 padding 或命中区有关（唯一相关的是
+  `#8713 Place touches and the mouse in transformed views`，说的是被缩放 / 旋转的视图）。而且
+  nightly 的 CLI 会把应用里的 `nsh-core = "0.11.1"` 改指到它自己的 git 提交
+  （`nsh-cli/src/rust_app/crates.rs` 的 `Nsh::Nightly(rev)`），升 CLI 就会连 Rust 侧一起换成 git
+  版本。因此**仍然固定在 0.11.1**。
 
 ## 5. 验收与证据
 
-- 测试：`cargo test --workspace` —— `sleeve-core` 35、`sleeve-fixture` 20、
-  `sleeve-sonust` 32 + 9（对 fixture 的真 HTTP 集成测试）、`sleeve-store` 7、`sleeve-ui` 15，
-  共 118 项，全部通过；`cargo check --workspace --all-targets` 无警告；`cargo fmt --check` 干净。
+- 测试：`cargo test --workspace` —— `sleeve-core` 57、`sleeve-fixture` 20、
+  `sleeve-sonust` 38 + 13（对 fixture 的真 HTTP 集成测试，含 M2-A 的 star / 歌单 / 歌词 /
+  scrobble）、`sleeve-store` 11、`sleeve-ui` 19，共 158 项，全部通过；
+  `cargo check --workspace --all-targets` 无警告；`cargo fmt --check` 干净。
 - 构建：`nsh check` 通过；`scripts/android-app.sh` 出 `app-debug.apk` 并装到真机；
   `nsh package --target android --abi arm64-v8a --run` 仍可打包运行（另一条路径）。
 - 真机：`docs/evidence/README.md` 记录了每轮的命令、fixture 日志、`dumpsys` 输出、截图，
@@ -254,7 +277,7 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 | 凭据存储 | 已在 M2-A 换成 Android Keystore AES-GCM（`CredentialVault`），旧明文文件迁移后删除；真机实测 `shared_prefs/sleeve_vault.xml` 只有密文，`grep` 不到 API Key 与地址 | 保持：宿主侧流地址里的凭据仍只在内存与 MediaItem 里 |
 | 「保存并连接」的任务所有权 | 已修（`app_task`），但这是一个容易再犯的坑 | 新增跨屏异步工作时一律走 `app_task`，不加裸 `spawn` |
 | 队列恢复 | 真机已实测 `am force-stop` 后重开回到同一队列同一首与位置（见 `docs/evidence/m2a-restored-listen.png`）；`am kill`（服务活着）那条路径仍未实测 | M2-B 补 `am kill` 与「重开后按播放从恢复点续播」 |
-| nsh 0.11.1 的 Android 命中偏移 | 实测：带 `padding-top` 的容器里的子按钮，命中区比画面低那份 padding（专辑页「播放」药丸偏 55 px）；改成 `mt_5` 后仍然偏，说明根因在 nsh | M2-B：换不被偏移的排版或升 nsh；先把「播放」「保存并连接」「删除这个歌单」做成可点 |
+| nsh 0.11.1 的 Android 命中偏移 | 实测（真机）：带 padding 的容器里的**直接子按钮**命中区偏开一个 padding（专辑页「播放」药丸偏 55 px）。第二轮把那份 padding 换成 margin（视觉不变）后**偏移消失**：药丸正中与上边缘 +7 px 都能点（`m2a2-hit-test-run.txt`）。nsh 这边没得升：crates.io 最新仍是 0.11.1，nightly `152dd30` 的 Android 运行时在 padding / 命中区上一处没改，且 nightly 会把 crate 改指到 git 提交 | 规则写进 §4 与代码注释：**容器自己不带 padding 去装可点的子元素**，留白用 margin。第二轮的 5 处（三个页头返回、测试连接、保存并连接、曲库齿轮）已改，真机上还没重新点过 |
 | 打断与耳机 | `handleAudioFocus`、`setHandleAudioBecomingNoisy` 都设了（Media3 内建），**没有**在真机上验证来电 / 耳机拔出 | M2 用 `adb shell` 的音频焦点工具或真机手动验证；不行就自己写 `AudioManager` 焦点回调 |
 | 两个 APK 同名 | 两条路径都用 `top.pingfury.sleeve`，互相覆盖安装（数据保留：同一个 debug 签名） | 开发时注意当前装的是哪一个（宿主有 `PlaybackService`，`nsh package` 的没有）；M2 决定是否改包名或只留一条 |
 | nsh 版本漂移 | CLI 与 crates 都固定在 0.11.1 | 升级时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`、本文 §4 与 §3 |

@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sleeve_fixture::{Config, Fixture, start};
+use sleeve_fixture::{Config, Fixture, Scrobble, start};
 use sleeve_sonust::{AlbumList, Client, Kind, Secret, StdHttp, Target};
 
 fn target_for(server: &str, config: &Config) -> Target {
@@ -220,4 +220,220 @@ fn the_fixture_is_deterministic_across_servers() {
     );
     first.stop();
     second.stop();
+}
+
+// ── M2-A: stars, playlists, lyrics and scrobbles over the wire ─────────────
+//
+// The endpoints added for M2-A go through the same client and the same real
+// socket: what is being checked is the request the server sees (the parameter
+// names Sonust expects) and that the answer is read back as the app needs it.
+
+/// `star` and `unstar` are kept by the server: what was starred comes back
+/// from `getStarred2`, and an unstarred track leaves it again.
+#[test]
+fn a_star_is_kept_by_the_server_and_taken_off_again() {
+    let config = Config::default();
+    let fixture = Fixture::new(config.clone());
+    let server = start("127.0.0.1:0", fixture.clone()).unwrap();
+    let client = Client::new(target_for(&server.url(), &config), StdHttp);
+
+    assert!(client.starred().unwrap().is_empty());
+
+    client.star("tr-1").unwrap();
+    client.star("tr-5").unwrap();
+    let starred = client.starred().unwrap();
+    assert_eq!(
+        starred
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tr-1", "tr-5"]
+    );
+    // The track comes back whole, not just its id: a starred list can be
+    // played without asking for every song again.
+    assert_eq!(starred[0].title, fixture.tracks[0].title);
+
+    client.unstar("tr-1").unwrap();
+    let starred = client.starred().unwrap();
+    assert_eq!(starred.len(), 1);
+    assert_eq!(starred[0].id.as_str(), "tr-5");
+
+    // A track the server does not have is refused, and the refusal is a
+    // server answer rather than a network failure.
+    assert_eq!(client.star("tr-99999").unwrap_err().kind(), Kind::NotFound);
+    server.stop();
+}
+
+/// The playlist endpoints, end to end: list, open, create with a track, add
+/// and remove inside one, rename, and delete.
+#[test]
+fn playlists_are_listed_opened_created_edited_and_deleted() {
+    let config = Config::default();
+    let fixture = Fixture::new(config.clone());
+    let server = start("127.0.0.1:0", fixture.clone()).unwrap();
+    let client = Client::new(target_for(&server.url(), &config), StdHttp);
+
+    // The two the fixture seeds, each with the count the list reports.
+    let playlists = client.playlists().unwrap();
+    assert_eq!(playlists.len(), 2);
+    assert_eq!(playlists[0].id.as_str(), "pl-1");
+    assert_eq!(playlists[0].name, "夜里的歌");
+    assert_eq!(playlists[0].song_count, 3);
+    assert_eq!(playlists[1].song_count, 4);
+
+    // Opening one gives its tracks, in order, as whole tracks.
+    let detail = client.playlist("pl-1").unwrap();
+    assert_eq!(detail.playlist.name, "夜里的歌");
+    assert_eq!(
+        detail
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tr-1", "tr-4", "tr-9"]
+    );
+    assert_eq!(detail.tracks[0].title, fixture.tracks[0].title);
+
+    // A new playlist, with the track named in the request already in it.
+    client.create_playlist("新歌单", &["tr-3"]).unwrap();
+    let playlists = client.playlists().unwrap();
+    assert_eq!(playlists.len(), 3);
+    let created = playlists.last().unwrap();
+    assert_eq!(created.name, "新歌单");
+    assert_eq!(created.song_count, 1);
+    let created_id = created.id.as_str().to_owned();
+
+    // One request that adds a track and takes one out: the removal goes
+    // first, so the index it names is the one the server still has.
+    client
+        .update_playlist(&created_id, &["tr-7"], &["0"], None)
+        .unwrap();
+    let detail = client.playlist(&created_id).unwrap();
+    assert_eq!(
+        detail
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tr-7"]
+    );
+
+    // A rename travels on its own.
+    client
+        .update_playlist(&created_id, &[], &[], Some("改过名的歌单"))
+        .unwrap();
+    assert_eq!(
+        client.playlist(&created_id).unwrap().playlist.name,
+        "改过名的歌单"
+    );
+
+    // Deleting it leaves the two seeds; asking for it again is not found.
+    client.delete_playlist(&created_id).unwrap();
+    assert_eq!(client.playlists().unwrap().len(), 2);
+    assert_eq!(
+        client.playlist(&created_id).unwrap_err().kind(),
+        Kind::NotFound
+    );
+    // A playlist the server never had, and a name the server will not take.
+    assert_eq!(
+        client.playlist("pl-99999").unwrap_err().kind(),
+        Kind::NotFound
+    );
+    assert!(client.create_playlist("   ", &[]).is_err());
+    server.stop();
+}
+
+/// The lyric sheets the fixture serves: timed for every fourth track, plain
+/// for the one after it, and nothing at all for the rest.
+#[test]
+fn lyrics_come_back_timed_plain_and_absent() {
+    let config = Config::default();
+    let server = start("127.0.0.1:0", Fixture::new(config.clone())).unwrap();
+    let client = Client::new(target_for(&server.url(), &config), StdHttp);
+
+    // tr-4 is timed: four lines, each with the millisecond it starts at, and
+    // the first one a little into the track.
+    let timed = client.lyrics_by_song_id("tr-4").unwrap();
+    assert!(timed.synced());
+    assert_eq!(timed.lines.len(), 4);
+    assert!(timed.lines[0].at_ms.unwrap() > 0);
+    assert!(timed.lines[0].at_ms < timed.lines[1].at_ms);
+    // The fixture writes the track's own title into each line, so the sheet
+    // proves it is this song's.
+    let title = Fixture::new(config.clone()).tracks[3].title.clone();
+    assert!(
+        timed.lines[0].text.starts_with(&title),
+        "{}",
+        timed.lines[0].text
+    );
+    assert_eq!(timed.lang, "zho");
+    // The line playing at a moment is the last one that has started.
+    assert_eq!(timed.line_at(timed.lines[1].at_ms.unwrap() + 1), Some(1));
+    assert_eq!(timed.line_at(0), None);
+
+    // tr-5 is plain: lines with no time, so the sheet must not pretend to
+    // know which one is playing.
+    let plain = client.lyrics_by_song_id("tr-5").unwrap();
+    assert!(!plain.is_empty());
+    assert!(!plain.synced());
+    assert!(plain.lines.iter().all(|line| line.at_ms.is_none()));
+    assert_eq!(plain.line_at(5_000), None);
+
+    // tr-2 has none, and neither does a song the server does not have.
+    assert!(client.lyrics_by_song_id("tr-2").unwrap().is_empty());
+    assert_eq!(
+        client.lyrics_by_song_id("tr-99999").unwrap_err().kind(),
+        Kind::NotFound
+    );
+
+    // The older endpoint still answers, by artist and title.
+    let fallback = client.lyrics("Björk", &fixture_title(&config, 0)).unwrap();
+    assert!(!fallback.is_empty());
+    assert!(!fallback.synced());
+    server.stop();
+}
+
+#[test]
+fn the_time_a_play_happened_at_is_what_the_server_is_told() {
+    let config = Config::default();
+    let fixture = Fixture::new(config.clone());
+    let server = start("127.0.0.1:0", fixture.clone()).unwrap();
+    let client = Client::new(target_for(&server.url(), &config), StdHttp);
+
+    client.scrobble("tr-12", 1_700_000_000, true).unwrap();
+    // A `now playing` notification is accepted by the server and counted by
+    // nobody: it is not a play, and the client is not told it was one.
+    client.scrobble("tr-12", 1_700_000_100, false).unwrap();
+    client.scrobble("tr-13", 1_700_000_200, true).unwrap();
+
+    let scrobbles = fixture.scrobbles.lock().unwrap().clone();
+    assert_eq!(
+        scrobbles,
+        vec![
+            Scrobble {
+                song: "tr-12".to_owned(),
+                at: 1_700_000_000
+            },
+            Scrobble {
+                song: "tr-13".to_owned(),
+                at: 1_700_000_200
+            },
+        ]
+    );
+
+    // A song the server does not have is refused, not accepted silently.
+    assert_eq!(
+        client
+            .scrobble("tr-99999", 1_700_000_300, true)
+            .unwrap_err()
+            .kind(),
+        Kind::NotFound
+    );
+    server.stop();
+}
+
+/// The fixture's first track title, which the plain-lyrics endpoint looks up
+/// by name.
+fn fixture_title(config: &Config, index: usize) -> String {
+    Fixture::new(config.clone()).tracks[index].title.clone()
 }

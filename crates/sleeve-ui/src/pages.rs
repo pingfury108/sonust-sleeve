@@ -30,6 +30,33 @@ use crate::widgets::{
     row_action, section, shade, shelf_card, star_action, status_line, track_row,
 };
 
+/// The two quiet actions of a track row: star it, and add it to the queue.
+///
+/// The star is the server's (`star` / `unstar`, optimistically applied and
+/// rolled back when the server refuses); the queue add is the reducer's. Both
+/// only ask; neither decides anything here.
+fn track_actions(state: &AppState, track: &sleeve_core::Track) -> Vec<AnyElement> {
+    let starred = {
+        let state = state.clone();
+        let id = track.id.0.clone();
+        move || state.is_starred(&id)
+    };
+    let star = {
+        let state = state.clone();
+        let track = track.clone();
+        move || state.toggle_star(&track)
+    };
+    let queue = {
+        let state = state.clone();
+        let track = track.clone();
+        move || state.enqueue(&track)
+    };
+    vec![
+        star_action(starred, star).into_element(),
+        row_action(|| Icon::Plus, move || sleeve().faint, queue).into_element(),
+    ]
+}
+
 /// The cover URL of a row's cover id, at `size`, when there is a connection.
 fn art(
     state: AppState,
@@ -707,6 +734,7 @@ fn songs(state: AppState) -> impl IntoElement {
                             state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
                         }
                     };
+                    let actions = track_actions(&state, &track);
                     track_row(
                         art(state.clone(), track.cover_id.clone(), 120),
                         track.mark(),
@@ -716,6 +744,7 @@ fn songs(state: AppState) -> impl IntoElement {
                         duration(track.duration_secs as f32),
                         playing,
                         press,
+                        actions,
                     )
                     .into_element()
                 })
@@ -971,9 +1000,9 @@ pub fn playlist(state: AppState) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .px_2()
-                .pt_3()
-                .pb_2()
+                .mx_2()
+                .mt_3()
+                .mb_2()
                 .child(icon_button(Icon::ChevronDown, close))
                 .child(
                     text("歌单")
@@ -1052,21 +1081,6 @@ fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> An
                 let id = track.id.0.clone();
                 move || state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
             };
-            let starred = {
-                let state = state.clone();
-                let id = track.id.0.clone();
-                move || state.is_starred(&id)
-            };
-            let star = {
-                let state = state.clone();
-                let track = track.clone();
-                move || state.toggle_star(&track)
-            };
-            let queue = {
-                let state = state.clone();
-                let track = track.clone();
-                move || state.enqueue(&track)
-            };
             let remove = {
                 let state = state.clone();
                 let id = playlist_id.clone();
@@ -1079,11 +1093,13 @@ fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> An
                 duration(track.duration_secs as f32),
                 playing,
                 press,
-                vec![
-                    star_action(starred, star).into_element(),
-                    row_action(|| Icon::Plus, move || sleeve().faint, queue).into_element(),
-                    row_action(|| Icon::Close, move || sleeve().faint, remove).into_element(),
-                ],
+                {
+                    let mut actions = track_actions(&state, track);
+                    actions.push(
+                        row_action(|| Icon::Close, move || sleeve().faint, remove).into_element(),
+                    );
+                    actions
+                },
             )
             .into_element()
         })
@@ -1425,6 +1441,24 @@ fn found(state: AppState) -> impl IntoElement {
                                         && state.now().map(|now| now.id) == Some(track.get().id.0)
                                 }
                             };
+                            let starred = {
+                                let state = state.clone();
+                                move || state.is_starred(&track.get().id.0)
+                            };
+                            let star = {
+                                let state = state.clone();
+                                move || {
+                                    let track = track.get();
+                                    state.toggle_star(&track);
+                                }
+                            };
+                            let queue = {
+                                let state = state.clone();
+                                move || {
+                                    let track = track.get();
+                                    state.enqueue(&track);
+                                }
+                            };
                             track_row(
                                 art_of(state.clone(), 120, move || track.get().cover_id),
                                 move || track.get().mark(),
@@ -1443,6 +1477,11 @@ fn found(state: AppState) -> impl IntoElement {
                                 move || duration(track.get().duration_secs as f32),
                                 playing,
                                 press,
+                                vec![
+                                    star_action(starred, star).into_element(),
+                                    row_action(|| Icon::Plus, move || sleeve().faint, queue)
+                                        .into_element(),
+                                ],
                             )
                         }
                     })),
@@ -1492,9 +1531,9 @@ pub fn settings(state: AppState) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .px_2()
-                .pt_3()
-                .pb_2()
+                .mx_2()
+                .mt_3()
+                .mb_2()
                 .child(icon_button(Icon::ChevronDown, close))
                 .child(
                     text("设置")
@@ -1578,7 +1617,7 @@ pub fn settings(state: AppState) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .pt_1()
+                            .mt_1()
                             .child(ghost_pill("测试连接", test))
                             .child(when(
                                 {
@@ -1609,7 +1648,7 @@ pub fn settings(state: AppState) -> impl IntoElement {
                                 },
                             )),
                     )
-                    .child(view().pt_6().child(pill("保存并连接", Icon::Check, save)))
+                    .child(view().mt_6().child(pill("保存并连接", Icon::Check, save)))
                     .child(when(
                         {
                             let state = state.clone();
@@ -1704,9 +1743,9 @@ pub fn album(state: AppState) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .px_2()
-                .pt_3()
-                .pb_2()
+                .mx_2()
+                .mt_3()
+                .mb_2()
                 .child(icon_button(Icon::ChevronDown, close))
                 .child(
                     text("专辑")
@@ -1794,6 +1833,7 @@ fn album_page(state: AppState, detail: Rc<sleeve_core::AlbumDetail>) -> AnyEleme
                 duration(track.duration_secs as f32),
                 playing,
                 press,
+                track_actions(&state, track),
             )
             .into_element()
         })
