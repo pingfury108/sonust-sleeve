@@ -9,7 +9,7 @@
 //! keeps the Android cross-build free of a TLS stack it would never use.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::error::{Kind, SonustError};
@@ -45,8 +45,7 @@ enum Answer {
 /// One request, without following anything.
 fn request_once(url: &str, timeout: Duration) -> Result<Answer, SonustError> {
     let parsed = Url::parse(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .map_err(|error| SonustError::new(Kind::Unreachable, error.to_string()))?;
+    let mut stream = connect(&parsed, timeout)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -76,6 +75,27 @@ fn request_once(url: &str, timeout: Duration) -> Result<Answer, SonustError> {
         }
         _ => Err(SonustError::new(Kind::Http, format!("HTTP {status}"))),
     }
+}
+
+/// Connects to `url`'s host, giving up after `timeout` seconds per address:
+/// a server that is off, or a phone on a network that does not route to it,
+/// must answer the listener with "cannot reach" rather than sit there.
+fn connect(url: &Url, timeout: Duration) -> Result<TcpStream, SonustError> {
+    let addrs = (url.host.as_str(), url.port)
+        .to_socket_addrs()
+        .map_err(|error| SonustError::new(Kind::Unreachable, error.to_string()))?;
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(SonustError::new(
+        Kind::Unreachable,
+        last.map(|error| error.to_string())
+            .unwrap_or_else(|| "the address resolved to nothing".to_owned()),
+    ))
 }
 
 /// A URL: enough of one to make a request, which is all this client needs.

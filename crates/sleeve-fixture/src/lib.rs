@@ -21,6 +21,10 @@ pub mod media;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+
+// The tests read a whole answer off a socket of their own.
+#[cfg(test)]
+use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,30 +272,35 @@ fn serve_connection(mut stream: TcpStream, fixture: &Fixture, audio: &[u8]) -> s
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(());
     }
-    // The rest of the head is not used, but it has to be read to keep the
-    // connection's framing.
+    // The head's other fields are read to keep the connection's framing; the
+    // `Range` one is the only one that changes the answer, because that is
+    // how a player asks to seek.
+    let mut range = None;
     let mut line = String::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_owned());
+            }
+        }
     }
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_owned();
     let target = parts.next().unwrap_or("/").to_owned();
-    // One line per request, without the query: the endpoint asked for, and no
-    // credential (they travel in the query string). `--log` style output for
-    // whoever is watching the fixture while a phone talks to it.
-    if std::env::var_os("SLEEVE_FIXTURE_LOG").is_some() {
-        let endpoint = target.split('?').next().unwrap_or("/");
-        println!("{method} {endpoint}");
-    }
-    let (path, query) = match target.split_once('?') {
+    let (path, mut query) = match target.split_once('?') {
         Some((path, query)) => (path.to_owned(), parse_query(query)),
         None => (target.clone(), HashMap::new()),
     };
+    // A test asks for a range with `__range` in the query, having no head to
+    // put a `Range` field in; a player on a phone sends the field.
+    if let Some(range) = range {
+        query.entry("__range".to_owned()).or_insert(range);
+    }
 
     let response = if method != "GET" && method != "HEAD" {
         Response::failed(0, "the fixture answers GET only")
@@ -300,6 +309,22 @@ fn serve_connection(mut stream: TcpStream, fixture: &Fixture, audio: &[u8]) -> s
     } else {
         rest(&path, &query, fixture)
     };
+
+    // One line per request, without the query: the endpoint asked for, how it
+    // answered, and no credential (they travel in the query string). `--log`
+    // style output for whoever is watching the fixture while a phone talks to
+    // it.
+    if std::env::var_os("SLEEVE_FIXTURE_LOG").is_some() {
+        let range = match query.get("__range") {
+            Some(range) => format!(", Range: {range}"),
+            None => String::new(),
+        };
+        println!(
+            "{method} {path} -> {}, {} bytes{range}",
+            response.status,
+            response.body.len()
+        );
+    }
 
     write_response(&mut stream, &response, method == "HEAD")
 }
@@ -1048,6 +1073,35 @@ mod tests {
             .map(|(_, value)| value.clone())
             .unwrap();
         assert_eq!(range, format!("bytes 0-99/{}", audio.len()));
+    }
+
+    #[test]
+    fn a_range_field_in_the_head_seeks_within_the_track() {
+        let fixture = Fixture::new(Config::default());
+        let user = fixture.config.user.clone();
+        let key = fixture.config.api_key.clone();
+        let server = start("127.0.0.1:0", fixture).unwrap();
+        let url = format!("/rest/stream.view?id=tr-1&u={user}&apiKey={key}");
+
+        let mut stream = TcpStream::connect(server.addr()).unwrap();
+        write!(
+            stream,
+            "GET {url} HTTP/1.1\r\nHost: fixture\r\nRange: bytes=100-199\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        server.stop();
+
+        // The head ends at the blank line; what follows is the audio itself.
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("a head and a body");
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        assert!(head.starts_with("HTTP/1.1 206 Partial Content"), "{head}");
+        assert!(head.contains("Content-Range: bytes 100-199/"), "{head}");
+        assert_eq!(raw.len() - (split + 4), 100);
     }
 
     #[test]

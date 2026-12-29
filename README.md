@@ -4,7 +4,8 @@
 
 Sleeve 是 [Sonust](https://github.com/pingfury108/sonust) 音乐服务的客户端。它把唱片封面当作主角：3 pt 圆角、发丝线、没有卡片的版面，深色为默认，浅色模式跟随系统。
 
-Sonust 是服务端，本仓库只包含客户端。当前状态是 **M0A：可运行的竖切**，用 mock 数据，不连真实服务、不需要凭据。
+Sonust 是服务端，本仓库只包含客户端。当前状态是 **M1：连真实 Sonust、浏览、搜索、点歌、真实出声**——
+在真机上用本地 fixture 服务器实测过（见 [docs/evidence/README.md](docs/evidence/README.md)）。
 
 ## 技术路线
 
@@ -25,10 +26,12 @@ nsh.json         应用清单：id top.pingfury.sleeve、根组件 App、主题�
 docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 ```
 
-## 当前状态（M1 进行中）
+## 当前状态（M1）
 
-代码已经能连上 Sonust 并真实播放，**真机上的登录闭环还没点通**（详见 `docs/evidence/README.md`
-的「本轮未验证的部分」）。已经具备的：
+真机上已实测通过：配置服务器 →「测试连接」→「保存并连接」→ 拉曲库 → 开专辑 →「播放」，
+音频由系统的 `android.media.MediaPlayer` 解码出声（`dumpsys audio` 里 `state:started`），
+媒体会话为 `PLAYING` 并带 metadata。未验证的部分写在 `docs/evidence/README.md` 的「未验证」一节：
+正在播放页的进度截图、后台/息屏继续播放、锁屏与通知上的控制。已经具备的：
 
 - **设置页**：服务器地址、用户名、API Key（推荐）或账号密码（`t`/`s` 盐值 token）、
   「测试连接」与「保存并连接」。凭据写在 app 私有目录的 `connection.json`（0600），
@@ -48,6 +51,14 @@ docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 还没做的（见 `docs/PLAN.md`）：歌词、收藏、下载与离线、歌单、后台播放的长期驻留
 （nsh 0.11.1 没有前台播放服务，Media3 也不在其 Android 运行时里）。
 
+### 两条网络通路（为什么 `http://` 不用系统栈）
+
+Android 的明文策略会拦住 `HttpURLConnection` 上的 `http://`——nsh 的 `fetch` 和播放器的
+`MediaHTTPService` 都走那条栈。所以：`http://` 的接口请求由 `sleeve-sonust` 自己的 HTTP/1.1
+客户端在阻塞线程上发送（`sleeve-ui` 的 `api.rs`），`https://` 仍走 `nsh` 的 `fetch`
+（系统的 TLS、代理、证书库）；播放器的流地址是明文时，靠 `nsh.json` 的
+`android.usesCleartextTraffic`（nsh 0.11.1 没有按构建区分清单的开关，取舍见 `docs/PLAN.md`）。
+
 ### 连一个本地 Sonust（不用真实凭据）
 
 仓库自带 `crates/sleeve-fixture`：一个说 OpenSubsonic 的本地替身，音频和封面都是生成的。
@@ -60,6 +71,10 @@ adb reverse tcp:4533 tcp:4533          # 手机通过数据线访问构建机的
 
 在 Sleeve 的设置页填 `http://127.0.0.1:4533`、用户名 `admin`、API Key `fixture-api-key`
 （fixture 的默认值），点「测试连接」→「连接正常」，再点「保存并连接」。
+
+`SLEEVE_FIXTURE_LOG=1` 让 fixture 每收到一个请求打印一行（`GET /rest/stream.view -> 200, 1323044 bytes`），
+不带 query，所以不含凭据。真机上的完整复现步骤、实际日志和未验证项见
+[docs/evidence/README.md](docs/evidence/README.md)。
 
 ## 环境
 
@@ -83,7 +98,9 @@ nsh --version   # nsh 0.11.1
 
 ```sh
 cargo check --workspace
-cargo test --workspace     # sleeve-core 26 项 + sleeve-ui 5 项
+cargo test --workspace
+# sleeve-core 32、sleeve-fixture 20、sleeve-sonust 32 + 9（对 fixture 的真 HTTP）、
+# sleeve-store 7、sleeve-ui 11 —— 共 111 项
 ```
 
 Android：

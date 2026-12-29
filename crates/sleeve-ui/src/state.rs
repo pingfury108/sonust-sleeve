@@ -12,6 +12,7 @@
 //!   player reported.
 
 use std::cell::RefCell;
+use std::future::Future;
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
@@ -23,6 +24,17 @@ use crate::api::Api;
 use crate::icons::Icon;
 use crate::media;
 use crate::player::{PlayerEvent, PlayerHost};
+
+/// Runs `future` under an owner of the app's own, not the screen's.
+///
+/// nsh's `spawn` ties a task to the owner that made it — the component whose
+/// handler called it — and ends the task when that component goes away. The
+/// app's work must not: a connection started from the settings page has to
+/// finish after the page closes, and the player's event loop has to keep
+/// running after the album page it started from is gone.
+pub(crate) fn app_task<T: 'static>(future: impl Future<Output = T> + 'static) -> Spawned<T> {
+    Owner::detached().run(|| spawn(future))
+}
 
 /// The four destinations of the tab bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,7 +489,7 @@ impl AppState {
         self.inner.connection.set(ConnectionState::Connecting);
 
         let state = self.clone();
-        spawn(async move {
+        app_task(async move {
             match api.ping().await {
                 Ok(info) => {
                     let server = describe(&info);
@@ -550,7 +562,7 @@ impl AppState {
         self.inner.testing.set(true);
         self.inner.test_result.set(None);
         let state = self.clone();
-        spawn(async move {
+        app_task(async move {
             let result = match api.ping().await {
                 Ok(_) => TestResult::Ok,
                 Err(error) if error.is_auth() => TestResult::Auth,
@@ -624,7 +636,7 @@ impl AppState {
         self.inner.route.set(Route::Album(album_id.to_owned()));
         let state = self.clone();
         let album_id = album_id.to_owned();
-        spawn(async move {
+        app_task(async move {
             let next = match api.album(&album_id).await {
                 Ok(detail) => AlbumState::Loaded(Rc::new(detail)),
                 Err(_) => AlbumState::Failed,
@@ -645,15 +657,20 @@ impl AppState {
         }
         self.inner.search.set(SearchState::Loading(query.clone()));
         let state = self.clone();
-        spawn(async move {
+        app_task(async move {
             let next = match api.search(&query, 60, 30, 20).await {
                 Ok(results) => SearchState::Done {
-                    query,
+                    query: query.clone(),
                     results: Rc::new(results),
                 },
-                Err(_) => SearchState::Failed(query),
+                Err(_) => SearchState::Failed(query.clone()),
             };
-            state.inner.search.set(next);
+            // A slower answer to an older query must not replace a newer one.
+            if let SearchState::Loading(current) = state.search() {
+                if current == query {
+                    state.inner.search.set(next);
+                }
+            }
         });
     }
 
@@ -663,7 +680,7 @@ impl AppState {
             return;
         };
         let state = self.clone();
-        spawn(async move {
+        app_task(async move {
             let info = api.ping().await.unwrap_or_default();
             state.load_library(api, info).await;
         });

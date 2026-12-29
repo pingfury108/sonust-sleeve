@@ -6,5 +6,8 @@
   "rust": "crates/sleeve-ui",
   "root": "App",
   "theme": "theme.json",
-  "appearance": "dark"
+  "appearance": "dark",
+  "android": {
+    "usesCleartextTraffic": true
+  }
 }

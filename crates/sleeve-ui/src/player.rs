@@ -76,7 +76,7 @@ impl PlayerHost {
         *self.current.borrow_mut() = Some(Rc::clone(&shared));
         let mine = Rc::clone(&self.generation);
 
-        spawn(async move {
+        crate::state::app_task(async move {
             loop {
                 let next = NextEvent {
                     player: Rc::clone(&shared),
