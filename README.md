@@ -64,7 +64,10 @@ Android：
 export ANDROID_HOME="$HOME/Android/Sdk"
 nsh run --target android                 # 构建 libnsh.so、安装并启动
 nsh package --target android --run       # 出 .nsh/out/Sleeve.apk，安装并启动
+nsh package --target android --abi arm64-v8a --run   # 只打设备需要的 ABI，省掉另一轮交叉编译
 ```
+
+首次交叉编译 nsh 的整套 crates 大约 13 分钟（arm64-v8a），之后增量重建 `libnsh.so` 不到 1 秒。
 
 `nsh.json` 的 `rust` 指向 `crates/sleeve-ui`，`root` 是 `App`；`nsh` 自己生成目标平台的 runner，本仓库不需要 desktop 平台依赖，也不提交任何构建产物（`.gitignore` 已含 `.nsh/`、`target/`）。
 
