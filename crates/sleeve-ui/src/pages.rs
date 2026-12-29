@@ -875,27 +875,37 @@ fn playlists(state: AppState) -> impl IntoElement {
         let state = state.clone();
         move || state.library().playlists.is_empty()
     };
-    let fill = {
+    // The field is controlled: what is typed has to be put into the signal
+    // itself, or `create` would read an empty name.
+    let fill = move |text: &str| name.set(text.to_owned());
+    let rows = {
         let state = state.clone();
-        move |text: &str| {
-            name.set(text.to_owned());
-            let _ = &state;
+        move || {
+            state
+                .library()
+                .playlists
+                .iter()
+                .cloned()
+                .enumerate()
+                .collect::<Vec<_>>()
         }
     };
-    let _ = fill;
 
     scroll().flex_1().scrollbar(false).child(
         view()
             .flex_col()
             .pb(px(24.0))
             // 新建歌单: a hairline field, and the one pill that makes it.
+            // The inset is a margin: the ＋ is pressed, so the row it sits in
+            // carries no padding of its own (see docs/evidence/README.md,
+            // "the hit test").
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2p5()
-                    .px_4()
-                    .py_3()
+                    .mx_4()
+                    .my_3()
                     .child(
                         view()
                             .flex_1()
@@ -913,6 +923,7 @@ fn playlists(state: AppState) -> impl IntoElement {
                                     .h(px(42.0))
                                     .text_size(px(15.0))
                                     .text_color(move || sleeve().text)
+                                    .on_change(fill)
                                     .on_submit({
                                         let create = create.clone();
                                         move |_: &str| create()
@@ -943,19 +954,22 @@ fn playlists(state: AppState) -> impl IntoElement {
                     .text_size(px(13.0))
                     .text_color(move || sleeve().muted)
             }))
-            .child(
-                view().flex_col().children(
-                    state
-                        .library()
-                        .playlists
-                        .iter()
-                        .enumerate()
-                        .map(|(index, playlist)| {
-                            playlist_row(state.clone(), index, playlist).into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-            ),
+            .child(view().flex_col().child(each(
+                rows,
+                |(index, playlist): &(usize, sleeve_core::Playlist)| {
+                    format!(
+                        "{}:{}:{}:{}",
+                        index, playlist.id.0, playlist.name, playlist.song_count
+                    )
+                },
+                {
+                    let state = state.clone();
+                    move |item, _| {
+                        let (index, playlist) = item.get();
+                        playlist_row(state.clone(), index, &playlist).into_element()
+                    }
+                },
+            ))),
     )
 }
 
@@ -1037,24 +1051,27 @@ pub fn playlist(state: AppState) -> impl IntoElement {
             },
             {
                 let state = state.clone();
-                move || {
-                    let detail = match state.playlist_state() {
-                        PlaylistState::Loaded(detail) => detail,
-                        _ => return view().into_element(),
-                    };
-                    playlist_page(state.clone(), detail)
-                }
+                move || playlist_page(state.clone())
             },
         ))
 }
 
-fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> AnyElement {
-    let playlist = detail.playlist.clone();
-    let playlist_id = playlist.id.0.clone();
+/// One playlist page.
+///
+/// Its name, its count and its tracks are bound to the state rather than read
+/// once: a playlist that is read again while the page is open — a track added
+/// from the screen beside it, one taken out here — redraws where it stands.
+fn playlist_page(state: AppState) -> AnyElement {
+    let Some(detail) = state.playlist_current() else {
+        return view().into_element();
+    };
+    let playlist_id = detail.playlist.id.0.clone();
+    let cover_id = detail.playlist.cover_id.clone();
+    let mark = detail.playlist.mark();
+
     let play_all = {
         let state = state.clone();
-        let detail = detail.clone();
-        move || state.play_playlist(&detail, None)
+        move || state.play_playlist(None)
     };
     let add_now = {
         let state = state.clone();
@@ -1066,44 +1083,22 @@ fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> An
         let id = playlist_id.clone();
         move || state.delete_playlist(&id)
     };
-    let rows = detail
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(index, track)| {
-            let detail = detail.clone();
-            let press = {
-                let state = state.clone();
-                move || state.play_playlist(&detail, Some(index))
-            };
-            let playing = {
-                let state = state.clone();
-                let id = track.id.0.clone();
-                move || state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
-            };
-            let remove = {
-                let state = state.clone();
-                let id = playlist_id.clone();
-                move || state.remove_from_playlist(&id, index)
-            };
-            queue_row(
-                state.clone(),
-                index,
-                track,
-                duration(track.duration_secs as f32),
-                playing,
-                press,
-                {
-                    let mut actions = track_actions(&state, track);
-                    actions.push(
-                        row_action(|| Icon::Close, move || sleeve().faint, remove).into_element(),
-                    );
-                    actions
-                },
-            )
-            .into_element()
-        })
-        .collect::<Vec<_>>();
+    let name = {
+        let state = state.clone();
+        move || state.playlist_name()
+    };
+    let count = {
+        let state = state.clone();
+        move || format!("{} 首", state.playlist_tracks().len())
+    };
+    let empty = {
+        let state = state.clone();
+        move || state.playlist_tracks().is_empty()
+    };
+    let rows = {
+        let state = state.clone();
+        move || state.playlist_tracks()
+    };
 
     scroll()
         .flex_1()
@@ -1120,19 +1115,19 @@ fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> An
                         .pt_2()
                         .pb_4()
                         .child(view().w(px(160.0)).child(cover_fill(
-                            art(state.clone(), playlist.cover_id.clone(), 480),
-                            playlist.mark(),
+                            art(state.clone(), cover_id, 480),
+                            mark,
                             shade(0),
                         )))
                         .child(
-                            text(playlist.name.clone())
+                            text(name)
                                 .mt_4()
                                 .text_size(px(22.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(move || sleeve().text),
                         )
                         .child(
-                            text(format!("{} 首", detail.tracks.len()))
+                            text(count)
                                 .mt_1()
                                 .text_size(px(14.0))
                                 .text_color(move || sleeve().muted),
@@ -1165,19 +1160,59 @@ fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> An
                             ),
                         ),
                 )
-                .child(when(
+                .child(when(empty, move || {
+                    empty_state(
+                        "这个歌单还是空的",
+                        "在正在播放时按上面的按钮，把那一首放进来。",
+                    )
+                }))
+                .child(view().flex_col().child(each(
+                    rows,
+                    |(index, track): &(usize, sleeve_core::Track)| {
+                        format!("{index}:{}", track.id.0)
+                    },
                     {
-                        let empty = rows.is_empty();
-                        move || empty
+                        let state = state.clone();
+                        let playlist_id = playlist_id.clone();
+                        move |item, _| {
+                            let (index, track) = item.get();
+                            let press = {
+                                let state = state.clone();
+                                move || state.play_playlist(Some(index))
+                            };
+                            let playing = {
+                                let state = state.clone();
+                                let id = track.id.0.clone();
+                                move || {
+                                    state.playing()
+                                        && state.now().map(|now| now.id == id).unwrap_or(false)
+                                }
+                            };
+                            let remove = {
+                                let state = state.clone();
+                                let id = playlist_id.clone();
+                                move || state.remove_from_playlist(&id, index)
+                            };
+                            queue_row(
+                                state.clone(),
+                                index,
+                                &track,
+                                duration(track.duration_secs as f32),
+                                playing,
+                                press,
+                                {
+                                    let mut actions = track_actions(&state, &track);
+                                    actions.push(
+                                        row_action(|| Icon::Close, move || sleeve().faint, remove)
+                                            .into_element(),
+                                    );
+                                    actions
+                                },
+                            )
+                            .into_element()
+                        }
                     },
-                    move || {
-                        empty_state(
-                            "这个歌单还是空的",
-                            "在正在播放时按上面的按钮，把那一首放进来。",
-                        )
-                    },
-                ))
-                .child(view().flex_col().children(rows)),
+                ))),
         )
         .into_element()
 }
@@ -2365,6 +2400,13 @@ pub fn queue(state: AppState) -> impl IntoElement {
         .child(when(
             {
                 let state = state.clone();
+                move || state.queue_snapshot().len() == 0
+            },
+            move || empty_state("队列是空的", "在曲库、搜索或歌单里点一首，就会放进来。"),
+        ))
+        .child(when(
+            {
+                let state = state.clone();
                 move || state.queue_snapshot().len() > 0
             },
             {
@@ -2380,101 +2422,36 @@ pub fn queue(state: AppState) -> impl IntoElement {
 /// ones after it can be moved up to play next or taken out — and the whole
 /// queue can be emptied. What each of those means is the reducer's rule; this
 /// only asks it.
+///
+/// The rows are keyed by their track and the buttons ask by track id, and the
+/// list is bound rather than read once: a row taken out, a track moved up, a
+/// queue that ends because the last track was cleared redraws where it stands.
 fn queue_body(state: AppState) -> impl IntoElement {
-    let snapshot = state.queue_snapshot();
-    let cursor = snapshot.cursor();
-    let upcoming = snapshot
-        .order()
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| *position > cursor)
-        .filter_map(|(position, index)| {
-            snapshot
-                .tracks()
-                .get(*index)
-                .cloned()
-                .map(|track| (position, track))
-        })
-        .collect::<Vec<_>>();
-    let current = snapshot.current().cloned();
-
-    let mut rows: Vec<AnyElement> = Vec::new();
-    if let Some(track) = &current {
-        let playing = {
-            let state = state.clone();
-            move || state.playing()
-        };
-        rows.push(
-            queue_row(
-                state.clone(),
-                0,
-                track,
-                String::new(),
-                playing,
-                || {},
-                vec![
-                    star_action(
-                        {
-                            let state = state.clone();
-                            let id = track.id.0.clone();
-                            move || state.is_starred(&id)
-                        },
-                        {
-                            let state = state.clone();
-                            let track = track.clone();
-                            move || state.toggle_star(&track)
-                        },
-                    )
-                    .into_element(),
-                ],
-            )
-            .into_element(),
-        );
-    }
-
-    let upcoming_rows = upcoming
-        .iter()
-        .enumerate()
-        .map(|(offset, (position, track))| {
-            let position = *position;
-            let jump = {
-                let state = state.clone();
-                move || state.jump_to(position)
-            };
-            let play_next = {
-                let state = state.clone();
-                move || state.queue_play_next(position)
-            };
-            let remove = {
-                let state = state.clone();
-                move || state.queue_remove_at(position)
-            };
-            let playing = {
-                let state = state.clone();
-                let id = track.id.0.clone();
-                move || state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
-            };
-            queue_row(
-                state.clone(),
-                offset + 1,
-                track,
-                duration(track.duration_secs as f32),
-                playing,
-                jump,
-                vec![
-                    row_action(|| Icon::PlayNext, move || sleeve().faint, play_next).into_element(),
-                    row_action(|| Icon::Close, move || sleeve().faint, remove).into_element(),
-                ],
-            )
-            .into_element()
-        })
-        .collect::<Vec<_>>();
-
+    let current = {
+        let state = state.clone();
+        move || {
+            state
+                .queue_current()
+                .map(|track| vec![(0usize, track)])
+                .unwrap_or_default()
+        }
+    };
+    let upcoming = {
+        let state = state.clone();
+        move || state.queue_upcoming()
+    };
+    let count = {
+        let state = state.clone();
+        move || format!("正在播放 · 队列里 {} 首", state.queue_snapshot().len())
+    };
+    let coming = {
+        let state = state.clone();
+        move || format!("接下来 {} 首", state.queue_upcoming().len())
+    };
     let clear = {
         let state = state.clone();
         move || state.queue_clear()
     };
-    let count = snapshot.len();
 
     scroll().flex_1().scrollbar(false).child(
         view()
@@ -2487,7 +2464,7 @@ fn queue_body(state: AppState) -> impl IntoElement {
                     .justify_between()
                     .pr_2()
                     .child(
-                        text(format!("正在播放 · 队列里 {count} 首"))
+                        text(count)
                             .px_4()
                             .py_2()
                             .text_size(px(12.0))
@@ -2507,9 +2484,48 @@ fn queue_body(state: AppState) -> impl IntoElement {
                             ),
                     ),
             )
-            .child(view().flex_col().children(rows))
+            .child(view().flex_col().child(each(
+                current,
+                |(position, track): &(usize, sleeve_core::Track)| {
+                    format!("{position}:{}", track.id.0)
+                },
+                {
+                    let state = state.clone();
+                    move |item, _| {
+                        let (_, track) = item.get();
+                        let playing = {
+                            let state = state.clone();
+                            move || state.playing()
+                        };
+                        queue_row(
+                            state.clone(),
+                            0,
+                            &track,
+                            String::new(),
+                            playing,
+                            || {},
+                            vec![
+                                star_action(
+                                    {
+                                        let state = state.clone();
+                                        let id = track.id.0.clone();
+                                        move || state.is_starred(&id)
+                                    },
+                                    {
+                                        let state = state.clone();
+                                        let track = track.clone();
+                                        move || state.toggle_star(&track)
+                                    },
+                                )
+                                .into_element(),
+                            ],
+                        )
+                        .into_element()
+                    }
+                },
+            )))
             .child(
-                text(format!("接下来 {} 首", upcoming_rows.len()))
+                text(coming)
                     .px_4()
                     .pt_5()
                     .pb_2()
@@ -2517,7 +2533,57 @@ fn queue_body(state: AppState) -> impl IntoElement {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || sleeve().muted),
             )
-            .child(view().flex_col().children(upcoming_rows)),
+            .child(view().flex_col().child(each(
+                upcoming,
+                |(position, track): &(usize, sleeve_core::Track)| {
+                    format!("{position}:{}", track.id.0)
+                },
+                {
+                    let state = state.clone();
+                    move |item, _| {
+                        let (position, track) = item.get();
+                        let id = track.id.0.clone();
+                        let jump = {
+                            let state = state.clone();
+                            let id = id.clone();
+                            move || state.jump_to_track(&id)
+                        };
+                        let play_next = {
+                            let state = state.clone();
+                            let id = id.clone();
+                            move || state.queue_play_next_track(&id)
+                        };
+                        let remove = {
+                            let state = state.clone();
+                            let id = id.clone();
+                            move || state.queue_remove_track(&id)
+                        };
+                        let playing = {
+                            let state = state.clone();
+                            let id = id.clone();
+                            move || {
+                                state.playing()
+                                    && state.now().map(|now| now.id == id).unwrap_or(false)
+                            }
+                        };
+                        queue_row(
+                            state.clone(),
+                            position,
+                            &track,
+                            duration(track.duration_secs as f32),
+                            playing,
+                            jump,
+                            vec![
+                                row_action(|| Icon::PlayNext, move || sleeve().faint, play_next)
+                                    .into_element(),
+                                row_action(|| Icon::Close, move || sleeve().faint, remove)
+                                    .into_element(),
+                            ],
+                        )
+                        .into_element()
+                    }
+                },
+            ))),
     )
 }
 

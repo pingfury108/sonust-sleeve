@@ -611,9 +611,12 @@ impl AppState {
         self.inner.notice.get()
     }
 
-    /// Whether anything has played: the mini player shows from then on.
+    /// Whether the mini player shows: something has played, and the queue
+    /// still holds a track. An emptied queue takes the bar away rather than
+    /// leaving an empty one behind.
     pub fn mini_visible(&self) -> bool {
-        self.inner.started.get() || self.playing()
+        (self.inner.started.get() || self.playing())
+            && self.inner.queue.with(|queue| queue.current().is_some())
     }
 
     /// Whether playback is running.
@@ -1064,8 +1067,41 @@ impl AppState {
         }
     }
 
-    /// Plays a playlist from its first track.
-    pub fn play_playlist(&self, detail: &PlaylistDetail, from: Option<usize>) {
+    /// The playlist the open page is showing, once it has arrived.
+    pub fn playlist_current(&self) -> Option<Rc<PlaylistDetail>> {
+        match self.inner.playlist.get() {
+            PlaylistState::Loaded(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    /// The open playlist's tracks, each with its place in it: what the
+    /// playlist page's rows are drawn from.
+    pub fn playlist_tracks(&self) -> Vec<(usize, Track)> {
+        self.playlist_current()
+            .map(|detail| {
+                detail
+                    .tracks
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The open playlist's name, while it is open.
+    pub fn playlist_name(&self) -> String {
+        self.playlist_current()
+            .map(|detail| detail.playlist.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Plays the open playlist from `from` (its first track when `None`).
+    pub fn play_playlist(&self, from: Option<usize>) {
+        let Some(detail) = self.playlist_current() else {
+            return;
+        };
         let tracks = detail.tracks.clone();
         if tracks.is_empty() {
             return;
@@ -1247,6 +1283,53 @@ impl AppState {
 
     // ── editing the queue ─────────────────────────────────────────────────
 
+    /// The track playing now, when the queue has one.
+    pub fn queue_current(&self) -> Option<Track> {
+        self.inner.queue.with(|queue| queue.current().cloned())
+    }
+
+    /// The tracks after the one playing, each with its position in the play
+    /// order: what the queue screen lists as 接下来.
+    pub fn queue_upcoming(&self) -> Vec<(usize, Track)> {
+        let snapshot = self.queue_snapshot();
+        let cursor = snapshot.cursor();
+        snapshot
+            .order()
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position > cursor)
+            .filter_map(|(position, index)| {
+                snapshot
+                    .tracks()
+                    .get(*index)
+                    .cloned()
+                    .map(|track| (position, track))
+            })
+            .collect()
+    }
+
+    /// Where the track with `track_id` sits in the play order, when the queue
+    /// still holds it.
+    ///
+    /// The queue screen's rows are known by their track, not by a number it
+    /// read once: the number a row had when it was drawn is not the number it
+    /// has after the row above it was taken out. Asking here, when the button
+    /// is pressed, is what keeps the rows honest.
+    fn queue_position_of(&self, track_id: &str) -> Option<usize> {
+        let snapshot = self.queue_snapshot();
+        snapshot
+            .order()
+            .iter()
+            .enumerate()
+            .find(|(_, index)| {
+                snapshot
+                    .tracks()
+                    .get(**index)
+                    .is_some_and(|track| track.id.0 == track_id)
+            })
+            .map(|(position, _)| position)
+    }
+
     /// Takes the track at `position` of the play order out of the queue.
     pub fn queue_remove_at(&self, position: usize) {
         let mut edited = false;
@@ -1259,6 +1342,13 @@ impl AppState {
         if edited {
             self.bump_rev();
             self.carry_out();
+        }
+    }
+
+    /// Takes `track_id` out of the queue.
+    pub fn queue_remove_track(&self, track_id: &str) {
+        if let Some(position) = self.queue_position_of(track_id) {
+            self.queue_remove_at(position);
         }
     }
 
@@ -1280,6 +1370,13 @@ impl AppState {
         if edited {
             self.bump_rev();
             self.carry_out();
+        }
+    }
+
+    /// Makes `track_id` the next track after the one playing.
+    pub fn queue_play_next_track(&self, track_id: &str) {
+        if let Some(position) = self.queue_position_of(track_id) {
+            self.queue_play_next(position);
         }
     }
 
@@ -1498,6 +1595,14 @@ impl AppState {
             }
         });
         self.carry_out();
+    }
+
+    /// Moves the queue to the track with `track_id`, the way a row of the
+    /// queue screen asks for it.
+    pub fn jump_to_track(&self, track_id: &str) {
+        if let Some(position) = self.queue_position_of(track_id) {
+            self.jump_to(position);
+        }
     }
 
     /// One more revision of the queue: the next plan carries its tracks.
@@ -1933,6 +2038,51 @@ mod tests {
             assert!(state.mini_visible());
             let now = state.now().expect("the track stays");
             assert!(!now.playing);
+        });
+    }
+
+    #[test]
+    fn clearing_the_queue_takes_the_mini_player_away_too() {
+        with_runtime(|| {
+            let state = AppState::new();
+            let library = mock::library();
+            state.play_tracks(library.songs.clone(), 0);
+            assert!(state.mini_visible());
+            assert_eq!(state.queue_upcoming().len(), library.songs.len() - 1);
+
+            state.queue_clear();
+
+            assert_eq!(state.queue_snapshot().len(), 0);
+            assert_eq!(state.now(), None);
+            assert!(state.queue_upcoming().is_empty());
+            // An emptied queue leaves no empty bar behind.
+            assert!(!state.mini_visible());
+        });
+    }
+
+    #[test]
+    fn a_queue_row_asks_by_track_and_not_by_the_number_it_was_drawn_with() {
+        with_runtime(|| {
+            let state = AppState::new();
+            let library = mock::library();
+            state.play_tracks(library.songs.clone(), 0);
+            let second = library.songs[1].id.0.clone();
+            let fourth = library.songs[3].id.0.clone();
+            let fifth = library.songs[4].id.0.clone();
+
+            // Take the second track out: every row after it moves up one, so a
+            // row that had kept the number it was drawn with would act on its
+            // neighbour.
+            state.queue_remove_track(&second);
+            assert_eq!(state.queue_snapshot().len(), library.songs.len() - 1);
+            assert!(state.queue_upcoming().iter().all(|(_, t)| t.id.0 != second));
+
+            state.queue_play_next_track(&fourth);
+            let upcoming = state.queue_upcoming();
+            assert_eq!(upcoming[0].1.id.0, fourth, "the fourth is next now");
+
+            state.jump_to_track(&fifth);
+            assert_eq!(state.now().map(|now| now.id), Some(fifth));
         });
     }
 
