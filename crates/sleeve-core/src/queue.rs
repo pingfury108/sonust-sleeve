@@ -44,7 +44,7 @@ impl Repeat {
 
 /// The outcome of a queue operation, so callers can tell a skip from a stop
 /// without inspecting the queue afterwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Advance {
     /// This track is now selected and playing.
     Started(TrackId),
@@ -56,9 +56,9 @@ pub enum Advance {
 
 impl Advance {
     /// The track that started, if any.
-    pub fn started(self) -> Option<TrackId> {
+    pub fn started(&self) -> Option<TrackId> {
         match self {
-            Self::Started(id) => Some(id),
+            Self::Started(id) => Some(id.clone()),
             Self::Ended | Self::Stopped => None,
         }
     }
@@ -150,7 +150,7 @@ impl Queue {
 
     /// The id of [`Queue::current`].
     pub fn current_id(&self) -> Option<TrackId> {
-        self.current().map(|t| t.id)
+        self.current().map(|t| t.id.clone())
     }
 
     /// Where the track at `index` (an index into [`Queue::tracks`]) sits in
@@ -419,7 +419,7 @@ pub fn up_next(queue: &Queue) -> VecDeque<TrackId> {
         .order()
         .iter()
         .skip(queue.cursor() + 1)
-        .map(|index| queue.tracks()[*index].id)
+        .map(|index| queue.tracks()[*index].id.clone())
         .collect()
 }
 
@@ -430,22 +430,30 @@ mod tests {
 
     fn track(id: u32, playable: bool) -> Track {
         Track {
-            id: TrackId(id),
+            id: TrackId::new(format!("tr-{id}")),
             title: format!("Track {id}"),
             artist: "Artist".to_owned(),
             album: "Album".to_owned(),
-            album_id: AlbumId(1),
+            album_id: AlbumId::new("al-1"),
+            cover_id: None,
             duration_secs: 180,
             playable,
         }
     }
 
-    fn ids(queue: &Queue) -> Vec<u32> {
-        queue.tracks().iter().map(|t| t.id.0).collect()
+    /// A track id, short enough to write in an assertion.
+    fn id(id: u32) -> TrackId {
+        TrackId::new(format!("tr-{id}"))
+    }
+
+    fn ids(queue: &Queue) -> Vec<String> {
+        queue.tracks().iter().map(|t| t.id.0.clone()).collect()
     }
 
     fn playing(queue: &Queue) -> Option<u32> {
-        queue.current_id().map(|id| id.0)
+        queue
+            .current_id()
+            .and_then(|id| id.0.strip_prefix("tr-")?.parse().ok())
     }
 
     #[test]
@@ -461,7 +469,7 @@ mod tests {
     #[test]
     fn resume_starts_the_first_playable_track() {
         let mut queue = Queue::new(vec![track(0, false), track(1, true), track(2, true)]);
-        assert_eq!(queue.resume(), Advance::Started(TrackId(1)));
+        assert_eq!(queue.resume(), Advance::Started(id(1)));
         assert_eq!(playing(&queue), Some(1));
         assert!(queue.playing());
     }
@@ -484,8 +492,8 @@ mod tests {
     #[test]
     fn next_walks_the_queue_and_stops_at_the_end_without_repeat() {
         let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
-        assert_eq!(queue.next(), Advance::Started(TrackId(1)));
-        assert_eq!(queue.next(), Advance::Started(TrackId(2)));
+        assert_eq!(queue.next(), Advance::Started(id(1)));
+        assert_eq!(queue.next(), Advance::Started(id(2)));
         // The end, repeat off: stopped, cursor stays on the last track.
         assert_eq!(queue.next(), Advance::Ended);
         assert!(!queue.playing());
@@ -497,15 +505,15 @@ mod tests {
         let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
         queue.set_repeat(Repeat::All);
         queue.play_index(2);
-        assert_eq!(queue.next(), Advance::Started(TrackId(0)));
-        assert_eq!(queue.previous(), Advance::Started(TrackId(2)));
+        assert_eq!(queue.next(), Advance::Started(id(0)));
+        assert_eq!(queue.previous(), Advance::Started(id(2)));
     }
 
     #[test]
     fn previous_at_the_start_restarts_the_first_track_without_repeat() {
         let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
         queue.play_index(0);
-        assert_eq!(queue.previous(), Advance::Started(TrackId(0)));
+        assert_eq!(queue.previous(), Advance::Started(id(0)));
         assert_eq!(playing(&queue), Some(0));
     }
 
@@ -513,8 +521,8 @@ mod tests {
     fn previous_walks_back() {
         let mut queue = Queue::new((0..4).map(|i| track(i, true)).collect());
         queue.play_index(3);
-        assert_eq!(queue.previous(), Advance::Started(TrackId(2)));
-        assert_eq!(queue.previous(), Advance::Started(TrackId(1)));
+        assert_eq!(queue.previous(), Advance::Started(id(2)));
+        assert_eq!(queue.previous(), Advance::Started(id(1)));
     }
 
     #[test]
@@ -524,11 +532,11 @@ mod tests {
         queue.play_index(1);
 
         // A track ended: the same track again.
-        assert_eq!(queue.advance(), Advance::Started(TrackId(1)));
+        assert_eq!(queue.advance(), Advance::Started(id(1)));
         assert_eq!(playing(&queue), Some(1));
 
         // The listener asked for the next track: it moves on.
-        assert_eq!(queue.next(), Advance::Started(TrackId(2)));
+        assert_eq!(queue.next(), Advance::Started(id(2)));
         assert_eq!(playing(&queue), Some(2));
         assert!(queue.playing());
     }
@@ -549,17 +557,17 @@ mod tests {
             track(2, false),
             track(3, true),
         ]);
-        assert_eq!(queue.next(), Advance::Started(TrackId(3)));
+        assert_eq!(queue.next(), Advance::Started(id(3)));
         // Nothing playable after 3, repeat off.
         assert_eq!(queue.next(), Advance::Ended);
         // And back: the unplayable rows are stepped over again.
-        assert_eq!(queue.previous(), Advance::Started(TrackId(0)));
+        assert_eq!(queue.previous(), Advance::Started(id(0)));
     }
 
     #[test]
     fn an_unplayable_track_is_never_selected() {
         let mut queue = Queue::new(vec![track(0, true), track(1, false), track(2, true)]);
-        assert_eq!(queue.play_index(1), Advance::Started(TrackId(2)));
+        assert_eq!(queue.play_index(1), Advance::Started(id(2)));
         assert_eq!(playing(&queue), Some(2));
     }
 
@@ -632,7 +640,7 @@ mod tests {
     fn playing_a_track_by_index_while_shuffled_keeps_the_row() {
         let mut queue = Queue::new((0..6).map(|i| track(i, true)).collect()).with_seed(9);
         queue.set_shuffle(true);
-        assert_eq!(queue.play_index(2), Advance::Started(TrackId(2)));
+        assert_eq!(queue.play_index(2), Advance::Started(id(2)));
         assert_eq!(playing(&queue), Some(2));
     }
 
@@ -640,8 +648,8 @@ mod tests {
     fn up_next_lists_the_rows_after_the_cursor() {
         let mut queue = Queue::new((0..4).map(|i| track(i, true)).collect());
         queue.play_index(1);
-        let next: Vec<u32> = up_next(&queue).iter().map(|id| id.0).collect();
-        assert_eq!(next, vec![2, 3]);
+        let next: Vec<String> = up_next(&queue).iter().map(|id| id.0.clone()).collect();
+        assert_eq!(next, vec!["tr-2".to_owned(), "tr-3".to_owned()]);
     }
 
     #[test]
@@ -652,6 +660,6 @@ mod tests {
             ..track(0, true)
         };
         assert_eq!(track.mark(), "封");
-        assert_eq!(ids(&Queue::new(vec![track])), vec![0]);
+        assert_eq!(ids(&Queue::new(vec![track])), vec!["tr-0".to_owned()]);
     }
 }

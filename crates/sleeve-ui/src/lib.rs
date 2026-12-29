@@ -7,17 +7,21 @@
 //!
 //! The layout of the code:
 //!
-//! * `sleeve-core` (another crate) holds the domain model and the playback
-//!   queue reducer. It knows nothing about nsh, and this crate never puts UI
-//!   state there.
+//! * `sleeve-core` holds the domain model, one loaded library and the
+//!   playback queue reducer. `sleeve-sonust` speaks the protocol,
+//!   `sleeve-store` keeps the credentials — none of them knows nsh.
 //! * [`theme`] is the app's vocabulary over the design tokens in
-//!   `theme.json`.
-//! * [`icons`] is the icon set, [`widgets`] the app's own components, and
-//!   [`pages`] the screens.
-//! * [`state`] holds what changes: the tab, the library group and the queue.
+//!   `theme.json`; [`icons`] is the icon set, [`widgets`] the app's own
+//!   components, [`pages`] the screens.
+//! * [`state`] holds what changes: the connection, the library, the queue and
+//!   where playback is; [`player`] is the sound itself; [`api`] reaches the
+//!   server without blocking the screen.
 
+mod api;
 mod icons;
+mod media;
 mod pages;
+mod player;
 mod state;
 mod theme;
 mod widgets;
@@ -27,7 +31,7 @@ use nsh_core::element::{FontWeight, ImageSrc};
 use nsh_core::prelude::*;
 
 use crate::icons::Icon;
-use crate::state::{AppState, Tab};
+use crate::state::{AppState, Route, Tab};
 use crate::theme::sleeve;
 use crate::widgets::{cover, icon_target};
 
@@ -38,11 +42,15 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// The app's root: the page that is showing, the mini player, and the tab
+/// The app's root: the screen that is showing, the mini player, and the tab
 /// bar.
 #[component]
 pub fn App() -> impl IntoElement {
     let state = AppState::new();
+    // A headset button or a lock screen control reaches the same queue the
+    // screen does, for as long as the app runs.
+    state.listen_for_media_keys();
+
     let shell = state.clone();
     let content = move || {
         view()
@@ -55,59 +63,135 @@ pub fn App() -> impl IntoElement {
                     .flex_1()
                     .min_h_0()
                     .flex_col()
-                    .child(page_area(shell.clone()))
-                    .child(mini_player(shell.clone()))
-                    .child(tab_bar(shell.clone())),
+                    .child(screen(shell.clone()))
+                    .child(chrome(shell.clone())),
             )
     };
-    // One declaration everywhere: off the desktops `window()` shows its
-    // content in the app's one surface.
     app_window().id("main").content(content)
 }
 
-/// The page that is showing. Each page is a reactive branch, so the one left
-/// is disposed and the one entered starts fresh.
-fn page_area(state: AppState) -> impl IntoElement {
+/// The screen showing: the tabs, or one of the screens that covers them.
+fn screen(state: AppState) -> impl IntoElement {
     view()
         .flex_1()
         .min_h_0()
         .child(when(
             {
                 let state = state.clone();
-                move || state.tab.get() == Tab::Listen
+                move || state.route() == Route::Main
             },
             {
                 let state = state.clone();
-                move || pages::listen(state.clone())
+                move || tabs(state.clone())
             },
         ))
         .child(when(
             {
                 let state = state.clone();
-                move || state.tab.get() == Tab::Library
+                move || state.route() == Route::Settings
             },
             {
                 let state = state.clone();
-                move || pages::library(state.clone())
+                move || pages::settings(state.clone())
             },
         ))
         .child(when(
             {
                 let state = state.clone();
-                move || state.tab.get() == Tab::Search
+                move || state.route() == Route::NowPlaying
             },
             {
                 let state = state.clone();
-                move || pages::search(state.clone())
+                move || pages::now_playing(state.clone())
             },
         ))
         .child(when(
             {
                 let state = state.clone();
-                move || state.tab.get() == Tab::Downloads
+                move || state.route() == Route::Queue
             },
-            move || pages::downloads(state.clone()),
+            {
+                let state = state.clone();
+                move || pages::queue(state.clone())
+            },
         ))
+        .child(when(
+            {
+                let state = state.clone();
+                move || matches!(state.route(), Route::Album(_))
+            },
+            {
+                let state = state.clone();
+                move || pages::album(state.clone())
+            },
+        ))
+}
+
+/// The four tabs and the page of the one showing.
+fn tabs(state: AppState) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_h_0()
+        .flex_col()
+        .child(
+            view()
+                .flex_1()
+                .min_h_0()
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || state.tab() == Tab::Listen
+                    },
+                    {
+                        let state = state.clone();
+                        move || pages::listen(state.clone())
+                    },
+                ))
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || state.tab() == Tab::Library
+                    },
+                    {
+                        let state = state.clone();
+                        move || pages::library(state.clone())
+                    },
+                ))
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || state.tab() == Tab::Search
+                    },
+                    {
+                        let state = state.clone();
+                        move || pages::search(state.clone())
+                    },
+                ))
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || state.tab() == Tab::Downloads
+                    },
+                    {
+                        let state = state.clone();
+                        move || pages::downloads(state.clone())
+                    },
+                )),
+        )
+        .child(mini_player(state.clone()))
+        .child(tab_bar(state))
+}
+
+/// The mini player and the tab bar, which show on the tabs and on an album
+/// page, and give way to the screens that cover everything.
+fn chrome(state: AppState) -> impl IntoElement {
+    let tabs_only = {
+        let state = state.clone();
+        move || state.route() == Route::Main
+    };
+    view()
+        .flex_col()
+        .child(when(tabs_only, move || tab_bar(state.clone())))
 }
 
 /// The mini player: the sleeve, the track, and the two controls that fit.
@@ -119,27 +203,33 @@ fn mini_player(state: AppState) -> impl IntoElement {
             move || state.mini_visible()
         },
         move || {
-            let mark = {
+            let open = {
                 let state = state.clone();
-                move || state.now().mark
+                move || state.set_route(Route::NowPlaying)
             };
-            let tint = {
+            let now = {
                 let state = state.clone();
-                move || {
-                    if state.now().shaded {
-                        sleeve().art_b
-                    } else {
-                        sleeve().art_a
-                    }
-                }
+                move || state.now()
+            };
+            let mark = {
+                let now = now.clone();
+                move || now().map(|now| now.mark).unwrap_or_default()
             };
             let title = {
-                let state = state.clone();
-                move || state.now().title
+                let now = now.clone();
+                move || now().map(|now| now.title).unwrap_or_default()
             };
             let sub = {
+                let now = now.clone();
+                move || now().map(|now| now.sub()).unwrap_or_default()
+            };
+            let art = {
                 let state = state.clone();
-                move || state.now().sub
+                let now = now.clone();
+                move || {
+                    let cover_id = now().and_then(|now| now.cover_id);
+                    state.cover_url(cover_id.as_deref(), 120)
+                }
             };
             let toggle = {
                 let state = state.clone();
@@ -150,60 +240,86 @@ fn mini_player(state: AppState) -> impl IntoElement {
                 move || state.next()
             };
             let glyph = {
-                let state = state.clone();
+                let now = now.clone();
                 move || {
-                    if state.playing() {
+                    if now().map(|now| now.playing).unwrap_or(false) {
                         Icon::Pause
                     } else {
                         Icon::Play
                     }
                 }
             };
+            let fill = {
+                let now = now.clone();
+                move || {
+                    let now = now();
+                    let ratio = match now {
+                        Some(now) if now.length_secs > 0.0 => {
+                            (now.position_secs / now.length_secs).clamp(0.0, 1.0)
+                        }
+                        _ => 0.0,
+                    };
+                    px(ratio * 100.0)
+                }
+            };
 
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(64.0))
-                .pl(px(14.0))
-                .pr(px(6.0))
+                .flex_col()
                 .bg(move || sleeve().s1)
                 .border_t_1()
                 .border_color(move || sleeve().hair)
-                .child(cover(44.0, mark, tint))
+                .child(
+                    // A hairline of progress along the top of the player: the
+                    // same position the now playing page shows, at a glance.
+                    view()
+                        .h(px(2.0))
+                        .bg(move || sleeve().track)
+                        .child(view().h(px(2.0)).w(fill).bg(move || sleeve().accent)),
+                )
                 .child(
                     view()
-                        .flex_1()
-                        .min_w_0()
-                        .ml_1p5()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(62.0))
+                        .pl(px(14.0))
+                        .pr(px(6.0))
+                        .on_press(open)
+                        .child(cover(44.0, art, mark, move || sleeve().art_a))
                         .child(
-                            text(title)
-                                .truncate()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || sleeve().text),
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .ml_1p5()
+                                .child(
+                                    text(title)
+                                        .truncate()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || sleeve().text),
+                                )
+                                .child(
+                                    text(sub)
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(move || sleeve().muted),
+                                ),
                         )
                         .child(
-                            text(sub)
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(move || sleeve().muted),
+                            icon_target(
+                                svg(move || ImageSrc::svg_markup(glyph().markup()))
+                                    .size(px(20.0))
+                                    .flex_none()
+                                    .text_color(move || sleeve().text),
+                            )
+                            .w(px(42.0))
+                            .on_press(toggle),
+                        )
+                        .child(
+                            icon_target(Icon::Next.sized(20.0).text_color(move || sleeve().text))
+                                .w(px(42.0))
+                                .on_press(next),
                         ),
-                )
-                .child(
-                    icon_target(
-                        svg(move || ImageSrc::svg_markup(glyph().markup()))
-                            .size(px(20.0))
-                            .flex_none()
-                            .text_color(move || sleeve().text),
-                    )
-                    .w(px(42.0))
-                    .on_press(toggle),
-                )
-                .child(
-                    icon_target(Icon::Next.sized(20.0).text_color(move || sleeve().text))
-                        .w(px(42.0))
-                        .on_press(next),
                 )
         },
     )
@@ -230,16 +346,16 @@ fn tab_bar(state: AppState) -> impl IntoElement {
 fn tab_item(state: AppState, tab: Tab) -> impl IntoElement {
     let select = {
         let state = state.clone();
-        move || state.tab.set(tab)
+        move || state.set_tab(tab)
     };
     let selected = {
         let state = state.clone();
-        move || state.tab.get() == tab
+        move || state.tab() == tab
     };
     let icon_color = {
         let state = state.clone();
         move || {
-            if state.tab.get() == tab {
+            if state.tab() == tab {
                 sleeve().text
             } else {
                 sleeve().muted
@@ -249,7 +365,7 @@ fn tab_item(state: AppState, tab: Tab) -> impl IntoElement {
     let label_color = {
         let state = state.clone();
         move || {
-            if state.tab.get() == tab {
+            if state.tab() == tab {
                 sleeve().text
             } else {
                 sleeve().muted

@@ -1,0 +1,15 @@
+[package]
+name = "sleeve-sonust"
+description = "Sleeve's Sonust/OpenSubsonic client: URL building, authentication, response parsing. No nsh, no UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+sleeve-core = { path = "../sleeve-core" }
+
+[dev-dependencies]
+sleeve-fixture = { path = "../sleeve-fixture" }

@@ -1,17 +1,28 @@
-//! The app's state: the catalog it draws, which tab is showing, and the
-//! playback queue.
+//! The app's state: the server connection, the library it loaded, the queue
+//! and where playback is.
 //!
-//! The catalog is a plain `Rc` — it is static mock data that never changes
-//! during M0A, and comparing ten thousand tracks on every write is not a price
-//! worth paying. What changes lives in signals: the tab, and the queue the
-//! reducer of `sleeve-core` drives.
+//! Two rules hold the shape together:
+//!
+//! * **The queue's rules are `sleeve-core`'s.** Every button goes through the
+//!   [`Queue`] reducer — what plays next, what wraps at the end, what an
+//!   unplayable row does — and this module only carries out what the reducer
+//!   decided (load this stream, pause, resume).
+//! * **The player owns the clock.** Position and duration come from the
+//!   decoder's events, never from a timer here; the screens draw what the
+//!   player reported.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
-use sleeve_core::{Catalog, Queue, Track, mock};
+use sleeve_core::{AlbumDetail, Library, Queue, Repeat, SearchResults, Track};
+use sleeve_sonust::{Kind, Secret, ServerInfo, SonustError, Target};
+use sleeve_store::{Connection, Store};
 
+use crate::api::Api;
 use crate::icons::Icon;
+use crate::media;
+use crate::player::{PlayerEvent, PlayerHost};
 
 /// The four destinations of the tab bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,118 +95,866 @@ impl LibraryGroup {
     }
 }
 
+/// Which screen is showing over the tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// The tabs themselves.
+    Main,
+    /// Settings: the server and the credential.
+    Settings,
+    /// The playing track, its time and its controls.
+    NowPlaying,
+    /// The queue.
+    Queue,
+    /// One album and its tracks.
+    Album(String),
+}
+
+/// How the connection stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// Nothing saved yet: the app has not been told where its music is.
+    Unconfigured,
+    /// Asking the server who it is and handing over the library.
+    Connecting,
+    /// Connected; the server's own name and version, for the settings page.
+    Ready { server: String },
+    /// The server refused the credentials.
+    AuthRefused,
+    /// The server could not be reached.
+    Unreachable,
+    /// Something else went wrong reading the library.
+    Trouble,
+}
+
+impl ConnectionState {
+    /// Whether the app has a library it can show.
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// The one sentence a screen shows when something is wrong. It says what
+    /// the listener can do, and never names a code, an address or a URL.
+    pub fn sentence(&self) -> Option<&'static str> {
+        match self {
+            Self::Unconfigured => Some("还没有连接 Sonust"),
+            Self::Connecting => None,
+            Self::Ready { .. } => None,
+            Self::AuthRefused => Some("登录信息已失效"),
+            Self::Unreachable => Some("无法连接服务器"),
+            Self::Trouble => Some("读取音乐库时出了点问题"),
+        }
+    }
+}
+
+/// What a search is doing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchState {
+    /// Nothing asked yet.
+    Idle,
+    /// The query in flight.
+    Loading(String),
+    /// The results of `query`.
+    Done {
+        query: String,
+        results: Rc<SearchResults>,
+    },
+    /// The search could not run.
+    Failed(String),
+}
+
+/// One album page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlbumState {
+    /// Loading the album.
+    Loading,
+    /// The album and its tracks.
+    Loaded(Rc<AlbumDetail>),
+    /// It could not be loaded.
+    Failed,
+}
+
+/// Where playback is, as the player reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Playback {
+    /// Seconds into the track.
+    pub position: f32,
+    /// The track's length in seconds, `0` until the player knows it.
+    pub duration: f32,
+    /// Whether the player is waiting for data.
+    pub buffering: bool,
+    /// Whether the player is sounding.
+    pub sounding: bool,
+}
+
+/// What the settings page's test button said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestResult {
+    /// The credentials work.
+    Ok,
+    /// The server refused them.
+    Auth,
+    /// The server did not answer.
+    Unreachable,
+}
+
 /// What the hero and the mini player show: one track, its sleeve and its
 /// length.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Now {
-    /// The mark on the sleeve.
+    /// The track's id, for the stream URL and the cover.
+    pub id: String,
+    /// The album's cover, when the server listed one.
+    pub cover_id: Option<String>,
+    /// The mark on the sleeve when there is no artwork.
     pub mark: String,
     /// The track's title.
     pub title: String,
-    /// `artist · album`.
-    pub sub: String,
-    /// Length in seconds.
-    pub length_secs: u32,
-    /// Which of the sleeve's two shades this album takes.
-    pub shaded: bool,
+    /// The artist.
+    pub artist: String,
+    /// The album.
+    pub album: String,
+    /// Length in seconds: the player's, once it knows it.
+    pub length_secs: f32,
+    /// Seconds into the track.
+    pub position_secs: f32,
     /// Whether playback is running.
     pub playing: bool,
+}
+
+impl Now {
+    /// `artist · album`, the line under a title.
+    pub fn sub(&self) -> String {
+        if self.album.is_empty() {
+            self.artist.clone()
+        } else if self.artist.is_empty() {
+            self.album.clone()
+        } else {
+            format!("{} · {}", self.artist, self.album)
+        }
+    }
 }
 
 /// The app's state.
 #[derive(Clone)]
 pub struct AppState {
-    /// The catalog being drawn (mock data in M0A).
-    pub catalog: Rc<Catalog>,
-    /// The tab showing.
-    pub tab: Signal<Tab>,
-    /// The library group showing.
-    pub group: Signal<LibraryGroup>,
-    /// The playback queue, over the library's rows.
-    pub queue: Signal<Queue>,
-    /// Whether anything has played: the mini player shows from then on.
-    pub started: Signal<bool>,
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    store: Option<Store>,
+    /// Where the server is and who we are to it.
+    api: RefCell<Option<Rc<Api>>>,
+    player: PlayerHost,
+
+    tab: Signal<Tab>,
+    route: Signal<Route>,
+    group: Signal<LibraryGroup>,
+    connection: Signal<ConnectionState>,
+    library: Signal<Rc<Library>>,
+    search: Signal<SearchState>,
+    album: Signal<AlbumState>,
+    notice: Signal<Option<String>>,
+
+    queue: Signal<Queue>,
+    started: Signal<bool>,
+    playback: Signal<Playback>,
+    /// The id of the track whose stream is loaded, so a re-selection of the
+    /// same track resumes instead of reloading.
+    loaded: RefCell<Option<String>>,
+
+    // The settings form.
+    form_server: Signal<String>,
+    form_user: Signal<String>,
+    form_key: Signal<String>,
+    formpassword: Signal<String>,
+    testing: Signal<bool>,
+    test_result: Signal<Option<TestResult>>,
 }
 
 impl AppState {
-    /// The app's state, with the mock catalog and a stopped queue.
+    /// The app's state, read from disk, and connected when it remembers a
+    /// server.
     pub fn new() -> Self {
-        let catalog = Rc::new(mock::catalog());
-        // The queue is compared with `Never`: a write always notifies, and no
-        // write walks ten thousand tracks to find out whether anything moved.
-        let queue = signal_with(Queue::new(catalog.library_tracks()), SignalEquals::Never);
-        Self {
-            catalog,
-            tab: signal(Tab::Listen),
-            group: signal(LibraryGroup::Songs),
-            queue,
-            started: signal(false),
+        let store = data_dir().map(|dir| Store::new(dir.join("sleeve")));
+        let saved = store.as_ref().and_then(Store::load).unwrap_or_default();
+
+        let state = Self {
+            inner: Rc::new(Inner {
+                store,
+                api: RefCell::new(None),
+                player: PlayerHost::new(),
+                tab: signal(Tab::Listen),
+                route: signal(Route::Main),
+                group: signal(LibraryGroup::Songs),
+                connection: signal(ConnectionState::Unconfigured),
+                library: signal(Rc::new(Library::empty())),
+                search: signal(SearchState::Idle),
+                album: signal(AlbumState::Loading),
+                notice: signal(None),
+                queue: signal_with(Queue::new(Vec::new()), SignalEquals::Never),
+                started: signal(false),
+                playback: signal(Playback::default()),
+                loaded: RefCell::new(None),
+                form_server: signal(saved.server.clone()),
+                form_user: signal(saved.user.clone()),
+                form_key: signal(saved.api_key.clone()),
+                formpassword: signal(saved.password.clone()),
+                testing: signal(false),
+                test_result: signal(None),
+            }),
+        };
+        state.hello();
+        state
+    }
+
+    /// Starts the media session's transport handlers, which stay for the
+    /// app's life: a headset button or a lock screen control reaches the same
+    /// queue the screen does.
+    pub fn listen_for_media_keys(&self) {
+        let play = self.clone();
+        media::action_handler(MediaSessionAction::Play, move || play.resume());
+        let pause = self.clone();
+        media::action_handler(MediaSessionAction::Pause, move || pause.pause());
+        let stop = self.clone();
+        media::action_handler(MediaSessionAction::Stop, move || stop.pause());
+    }
+
+    /// Connects if there is a saved connection.
+    fn hello(&self) {
+        let server = self.inner.form_server.get_untracked();
+        let user = self.inner.form_user.get_untracked();
+        let key = self.inner.form_key.get_untracked();
+        let password = self.inner.formpassword.get_untracked();
+        let connection = Connection {
+            server,
+            user,
+            api_key: key,
+            password,
+        };
+        if connection.is_complete() {
+            self.connect(connection);
         }
     }
 
-    /// The track the hero and the mini player show: what is playing, or the
-    /// last thing that played. Reading subscribes to the queue.
-    pub fn now(&self) -> Now {
-        self.queue.with(|queue| {
-            let playing = queue.playing().then(|| queue.current()).flatten();
-            let track: &Track = match playing {
-                Some(track) => track,
-                None => &self.catalog.hero,
-            };
-            Now {
-                mark: track.mark(),
-                title: track.title.clone(),
-                sub: format!("{} · {}", track.artist, track.album),
-                length_secs: track.duration_secs,
-                shaded: track.album_id.0 % 2 == 0,
-                playing: playing.is_some(),
-            }
-        })
+    // ── reading state ─────────────────────────────────────────────────────
+
+    /// The tab showing.
+    pub fn tab(&self) -> Tab {
+        self.inner.tab.get()
+    }
+
+    /// Shows `tab`, leaving any overlaid screen.
+    pub fn set_tab(&self, tab: Tab) {
+        self.inner.tab.set(tab);
+        self.inner.route.set(Route::Main);
+    }
+
+    /// The screen over the tabs.
+    pub fn route(&self) -> Route {
+        self.inner.route.get()
+    }
+
+    /// Shows `route`.
+    pub fn set_route(&self, route: Route) {
+        self.inner.route.set(route);
+    }
+
+    /// The library group showing.
+    pub fn group(&self) -> LibraryGroup {
+        self.inner.group.get()
+    }
+
+    /// Picks a library group.
+    pub fn set_group(&self, group: LibraryGroup) {
+        self.inner.group.set(group);
+    }
+
+    /// How the connection stands.
+    pub fn connection(&self) -> ConnectionState {
+        self.inner.connection.get()
+    }
+
+    /// The loaded library.
+    pub fn library(&self) -> Rc<Library> {
+        self.inner.library.get()
+    }
+
+    /// What the search is doing.
+    pub fn search(&self) -> SearchState {
+        self.inner.search.get()
+    }
+
+    /// What the album page is doing.
+    pub fn album_state(&self) -> AlbumState {
+        self.inner.album.get()
+    }
+
+    /// A quiet line under the page head, when there is something to say.
+    pub fn notice(&self) -> Option<String> {
+        self.inner.notice.get()
+    }
+
+    /// Whether anything has played: the mini player shows from then on.
+    pub fn mini_visible(&self) -> bool {
+        self.inner.started.get() || self.playing()
     }
 
     /// Whether playback is running.
     pub fn playing(&self) -> bool {
-        self.queue.with(|queue| queue.playing())
+        self.inner.queue.with(|queue| queue.playing())
     }
 
-    /// Whether the mini player shows: once something has played.
-    pub fn mini_visible(&self) -> bool {
-        self.started.get() || self.playing()
+    /// Where playback is.
+    pub fn playback(&self) -> Playback {
+        self.inner.playback.get()
+    }
+
+    /// The queue's state, for the queue screen.
+    pub fn queue_snapshot(&self) -> Queue {
+        self.inner.queue.with(|queue| queue.clone())
+    }
+
+    /// Whether shuffle is on.
+    pub fn shuffle(&self) -> bool {
+        self.inner.queue.with(|queue| queue.shuffle())
+    }
+
+    /// The end-of-queue mode.
+    pub fn repeat(&self) -> Repeat {
+        self.inner.queue.with(|queue| queue.repeat())
+    }
+
+    /// The cover URL for `cover_id`, at `size`, when the app is connected.
+    pub fn cover_url(&self, cover_id: Option<&str>, size: u32) -> Option<String> {
+        self.inner
+            .api
+            .borrow()
+            .as_ref()
+            .and_then(|api| api.cover_url(cover_id, size))
+    }
+
+    /// The track the hero and the mini player show: what is playing, or the
+    /// last thing that played.
+    pub fn now(&self) -> Option<Now> {
+        let playback = self.inner.playback.get();
+        self.inner.queue.with(|queue| {
+            let track = queue.current()?;
+            Some(Now {
+                id: track.id.0.clone(),
+                cover_id: track.cover_id.clone(),
+                mark: track.mark(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                length_secs: if playback.duration > 0.0 {
+                    playback.duration
+                } else {
+                    track.duration_secs as f32
+                },
+                position_secs: playback.position,
+                playing: queue.playing(),
+            })
+        })
+    }
+
+    // ── connecting ────────────────────────────────────────────────────────
+
+    /// Connects to `connection`: pings, then hands over the library.
+    pub fn connect(&self, connection: Connection) {
+        if !connection.is_complete() {
+            self.inner.connection.set(ConnectionState::Unconfigured);
+            return;
+        }
+        let secret = if connection.uses_api_key() {
+            Secret::ApiKey(connection.api_key.trim().to_owned())
+        } else {
+            Secret::Password(connection.password.clone())
+        };
+        let target = Target::new(connection.server.trim(), connection.user.trim(), secret);
+        let api = Rc::new(Api::new(Rc::new(target)));
+        *self.inner.api.borrow_mut() = Some(Rc::clone(&api));
+        self.inner.connection.set(ConnectionState::Connecting);
+
+        let state = self.clone();
+        spawn(async move {
+            match api.ping().await {
+                Ok(info) => {
+                    let server = describe(&info);
+                    state
+                        .inner
+                        .connection
+                        .set(ConnectionState::Ready { server });
+                    state.load_library(api, info).await;
+                }
+                Err(error) => {
+                    state.inner.connection.set(connection_state_of(&error));
+                }
+            }
+        });
+    }
+
+    async fn load_library(&self, api: Rc<Api>, info: ServerInfo) {
+        match api.library(&info).await {
+            Ok(library) => {
+                let songs = library.songs.len();
+                let albums = library.albums.len();
+                self.inner.library.set(Rc::new(library));
+                self.inner.notice.set(None);
+                let _ = (songs, albums);
+            }
+            Err(error) => {
+                self.inner.connection.set(connection_state_of(&error));
+            }
+        }
+    }
+
+    /// Reads the settings form and connects with it, saving when the app has
+    /// somewhere to save to.
+    pub fn save_settings(&self) {
+        let connection = Connection {
+            server: self.inner.form_server.get_untracked().trim().to_owned(),
+            user: self.inner.form_user.get_untracked().trim().to_owned(),
+            api_key: self.inner.form_key.get_untracked(),
+            password: self.inner.formpassword.get_untracked(),
+        };
+        if let Some(store) = &self.inner.store {
+            let _ = store.save(&connection);
+        }
+        self.inner.route.set(Route::Main);
+        self.connect(connection);
+    }
+
+    /// Tests the form's server and credentials without keeping them.
+    pub fn test_connection(&self) {
+        let connection = Connection {
+            server: self.inner.form_server.get_untracked().trim().to_owned(),
+            user: self.inner.form_user.get_untracked().trim().to_owned(),
+            api_key: self.inner.form_key.get_untracked(),
+            password: self.inner.formpassword.get_untracked(),
+        };
+        if !connection.is_complete() {
+            self.inner.test_result.set(Some(TestResult::Unreachable));
+            return;
+        }
+        let secret = if connection.uses_api_key() {
+            Secret::ApiKey(connection.api_key.trim().to_owned())
+        } else {
+            Secret::Password(connection.password.clone())
+        };
+        let api = Api::new(Rc::new(Target::new(
+            connection.server.trim(),
+            connection.user.trim(),
+            secret,
+        )));
+        self.inner.testing.set(true);
+        self.inner.test_result.set(None);
+        let state = self.clone();
+        spawn(async move {
+            let result = match api.ping().await {
+                Ok(_) => TestResult::Ok,
+                Err(error) if error.is_auth() => TestResult::Auth,
+                Err(_) => TestResult::Unreachable,
+            };
+            state.inner.testing.set(false);
+            state.inner.test_result.set(Some(result));
+        });
+    }
+
+    // ── the settings form ─────────────────────────────────────────────────
+
+    /// The server field's text.
+    pub fn form_server(&self) -> String {
+        self.inner.form_server.get()
+    }
+
+    /// The user field's text.
+    pub fn form_user(&self) -> String {
+        self.inner.form_user.get()
+    }
+
+    /// The API key field's text.
+    pub fn form_key(&self) -> String {
+        self.inner.form_key.get()
+    }
+
+    /// The password field's text.
+    pub fn form_password(&self) -> String {
+        self.inner.formpassword.get()
+    }
+
+    /// Writes the server field.
+    pub fn set_server(&self, text: &str) {
+        self.inner.form_server.set(text.to_owned());
+    }
+
+    /// Writes the user field.
+    pub fn set_user(&self, text: &str) {
+        self.inner.form_user.set(text.to_owned());
+    }
+
+    /// Writes the API key field.
+    pub fn set_key(&self, text: &str) {
+        self.inner.form_key.set(text.to_owned());
+    }
+
+    /// Writes the password field.
+    pub fn set_password(&self, text: &str) {
+        self.inner.formpassword.set(text.to_owned());
+    }
+
+    /// Whether a test is in flight.
+    pub fn testing(&self) -> bool {
+        self.inner.testing.get()
+    }
+
+    /// What the last test said.
+    pub fn test_result(&self) -> Option<TestResult> {
+        self.inner.test_result.get()
+    }
+
+    // ── browsing ──────────────────────────────────────────────────────────
+
+    /// Opens the album page for `album_id` and loads its tracks.
+    pub fn open_album(&self, album_id: &str) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        self.inner.album.set(AlbumState::Loading);
+        self.inner.route.set(Route::Album(album_id.to_owned()));
+        let state = self.clone();
+        let album_id = album_id.to_owned();
+        spawn(async move {
+            let next = match api.album(&album_id).await {
+                Ok(detail) => AlbumState::Loaded(Rc::new(detail)),
+                Err(_) => AlbumState::Failed,
+            };
+            state.inner.album.set(next);
+        });
+    }
+
+    /// Runs a search for `query`.
+    pub fn search_for(&self, query: &str) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            self.inner.search.set(SearchState::Idle);
+            return;
+        }
+        self.inner.search.set(SearchState::Loading(query.clone()));
+        let state = self.clone();
+        spawn(async move {
+            let next = match api.search(&query, 60, 30, 20).await {
+                Ok(results) => SearchState::Done {
+                    query,
+                    results: Rc::new(results),
+                },
+                Err(_) => SearchState::Failed(query),
+            };
+            state.inner.search.set(next);
+        });
+    }
+
+    /// Loads the library again.
+    pub fn refresh(&self) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let state = self.clone();
+        spawn(async move {
+            let info = api.ping().await.unwrap_or_default();
+            state.load_library(api, info).await;
+        });
+    }
+
+    // ── playing ───────────────────────────────────────────────────────────
+
+    /// Plays `tracks[index]`, replacing the queue with `tracks`.
+    pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.inner.queue.set(Queue::new(tracks));
+        self.inner.queue.update(|queue| {
+            queue.play_index(index);
+        });
+        self.carry_out();
+    }
+
+    /// Plays an album from its first track, optionally shuffled.
+    pub fn play_album(&self, detail: &AlbumDetail, shuffle: bool, from: Option<usize>) {
+        let tracks = detail.tracks.clone();
+        if tracks.is_empty() {
+            return;
+        }
+        self.inner.queue.set(Queue::new(tracks));
+        self.inner.queue.update(|queue| {
+            if shuffle {
+                queue.set_shuffle(true);
+            }
+            match from {
+                Some(index) => {
+                    queue.play_index(index);
+                }
+                None => {
+                    queue.resume();
+                }
+            }
+        });
+        self.carry_out();
     }
 
     /// Pauses if playing, resumes if paused.
     pub fn toggle(&self) {
-        self.queue.update(|queue| {
-            queue.toggle();
+        if self.playing() {
+            self.pause();
+        } else {
+            self.resume();
+        }
+    }
+
+    /// Resumes where it was, or starts the queue's current track.
+    pub fn resume(&self) {
+        let playing_before = self.playing();
+        self.inner.queue.update(|queue| {
+            queue.resume();
         });
-        self.mark_started();
+        let _ = playing_before;
+        self.carry_out();
+    }
+
+    /// Pauses where it is.
+    pub fn pause(&self) {
+        self.inner.queue.update(|queue| {
+            queue.pause();
+        });
+        self.inner.player.pause();
+        media::set_playing(false);
     }
 
     /// The manual skip forward.
     pub fn next(&self) {
-        self.queue.update(|queue| {
+        self.inner.queue.update(|queue| {
             queue.next();
         });
-        self.mark_started();
+        self.carry_out();
     }
 
-    /// Plays the library row at `index`.
-    pub fn play_index(&self, index: usize) {
-        self.queue.update(|queue| {
-            queue.play_index(index);
+    /// The manual skip back.
+    pub fn previous(&self) {
+        self.inner.queue.update(|queue| {
+            queue.previous();
         });
-        self.mark_started();
+        self.carry_out();
     }
 
-    fn mark_started(&self) {
-        if self.queue.with_untracked(|queue| queue.playing()) && !self.started.get_untracked() {
-            self.started.set(true);
+    /// Turns shuffle on or off.
+    pub fn toggle_shuffle(&self) {
+        self.inner.queue.update(|queue| {
+            let on = !queue.shuffle();
+            queue.set_shuffle(on);
+        });
+    }
+
+    /// Steps the end-of-queue mode: off, all, one.
+    pub fn cycle_repeat(&self) {
+        self.inner.queue.update(|queue| {
+            queue.cycle_repeat();
+        });
+    }
+
+    /// Seeks to `ratio` (0 to 1) of the current track.
+    pub fn seek_ratio(&self, ratio: f32) {
+        let playback = self.inner.playback.get_untracked();
+        let duration = {
+            let from_player = playback.duration;
+            if from_player > 0.0 {
+                from_player
+            } else {
+                self.now().map(|now| now.length_secs).unwrap_or(0.0)
+            }
+        };
+        if duration <= 0.0 {
+            return;
+        }
+        let to = (ratio.clamp(0.0, 1.0) * duration).max(0.0);
+        self.inner.player.seek(to);
+        self.inner.playback.update(|playback| {
+            playback.position = to;
+        });
+    }
+
+    /// Jumps to the track at `position` of the play order (the queue screen).
+    pub fn jump_to(&self, position: usize) {
+        self.inner.queue.update(|queue| {
+            let index = queue.order().get(position).copied();
+            if let Some(index) = index {
+                queue.play_index(index);
+            }
+        });
+        self.carry_out();
+    }
+
+    /// Carries out what the reducer just decided: load and start the track it
+    /// moved to, resume the one already loaded, or stop.
+    fn carry_out(&self) {
+        let (playing, current) = self
+            .inner
+            .queue
+            .with(|queue| (queue.playing(), queue.current().cloned()));
+        let Some(track) = current else {
+            // Nothing to play at all: the system's media controls say so too.
+            media::nothing_playing();
+            media::set_playing(false);
+            return;
+        };
+        if !playing {
+            self.inner.player.pause();
+            media::set_playing(false);
+            return;
+        }
+        self.inner.started.set(true);
+
+        let loaded = self.inner.loaded.borrow().clone();
+        if loaded.as_deref() == Some(track.id.as_str()) {
+            // The same stream: resume it rather than opening it again.
+            self.inner.player.resume();
+        } else {
+            let Some(api) = self.inner.api.borrow().clone() else {
+                self.inner
+                    .notice
+                    .set(Some("这一首要联网才能播放".to_owned()));
+                return;
+            };
+            let url = api.stream_url(track.id.as_str());
+            *self.inner.loaded.borrow_mut() = Some(track.id.0.clone());
+            self.inner.playback.set(Playback {
+                position: 0.0,
+                duration: track.duration_secs as f32,
+                buffering: true,
+                sounding: false,
+            });
+            media::now_playing(&track.title, &track.artist, &track.album);
+            let state = self.clone();
+            self.inner.player.play(url, move |event| state.heard(event));
+        }
+        media::set_playing(true);
+    }
+
+    /// What the player reported.
+    fn heard(&self, event: PlayerEvent) {
+        match event {
+            PlayerEvent::Ready { duration_secs } => {
+                self.inner.playback.update(|playback| {
+                    if duration_secs > 0.0 {
+                        playback.duration = duration_secs;
+                    }
+                    playback.buffering = false;
+                });
+            }
+            PlayerEvent::Playing => {
+                self.inner.playback.update(|playback| {
+                    playback.sounding = true;
+                    playback.buffering = false;
+                });
+                media::set_playing(true);
+            }
+            PlayerEvent::Paused => {
+                self.inner.playback.update(|playback| {
+                    playback.sounding = false;
+                });
+            }
+            PlayerEvent::Progress {
+                position_secs,
+                duration_secs,
+            } => {
+                self.inner.playback.update(|playback| {
+                    playback.position = position_secs;
+                    if duration_secs > 0.0 {
+                        playback.duration = duration_secs;
+                    }
+                });
+            }
+            PlayerEvent::Buffering(buffering) => {
+                self.inner.playback.update(|playback| {
+                    playback.buffering = buffering;
+                });
+            }
+            PlayerEvent::Ended => {
+                // The track ended by itself: the reducer decides what that
+                // means for the queue (repeat one replays it, otherwise on).
+                self.inner.queue.update(|queue| {
+                    queue.advance();
+                });
+                self.carry_out();
+            }
+            PlayerEvent::Failed => {
+                // This stream cannot be played: step over it, the way the
+                // queue steps over a row it cannot play.
+                *self.inner.loaded.borrow_mut() = None;
+                self.inner.queue.update(|queue| {
+                    queue.next();
+                });
+                let playing = self.inner.queue.with(|queue| queue.playing());
+                if playing {
+                    self.carry_out();
+                } else {
+                    self.inner.notice.set(Some("这一首暂时播放不了".to_owned()));
+                    self.inner.playback.update(|playback| {
+                        playback.sounding = false;
+                        playback.buffering = false;
+                    });
+                    media::set_playing(false);
+                }
+            }
         }
     }
 }
 
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How a server introduces itself, for the settings page: its own name and
+/// version, never an address.
+fn describe(info: &ServerInfo) -> String {
+    let name = if info.kind.is_empty() {
+        "Sonust".to_owned()
+    } else {
+        let mut chars = info.kind.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => "Sonust".to_owned(),
+        }
+    };
+    if info.server_version.is_empty() {
+        name
+    } else {
+        format!("{name} {}", info.server_version)
+    }
+}
+
+/// Which of the quiet sentences a failed request earns.
+fn connection_state_of(error: &SonustError) -> ConnectionState {
+    match error.kind() {
+        Kind::Auth => ConnectionState::AuthRefused,
+        Kind::Unreachable | Kind::Unsupported => ConnectionState::Unreachable,
+        Kind::Protocol | Kind::Http => ConnectionState::Unreachable,
+        _ => ConnectionState::Trouble,
+    }
+}
+
 /// `m:ss`, the way the design writes a length.
-pub fn duration(secs: u32) -> String {
+pub fn duration(secs: f32) -> String {
+    let secs = if secs.is_finite() && secs > 0.0 {
+        secs as u32
+    } else {
+        0
+    };
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
@@ -203,6 +962,7 @@ pub fn duration(secs: u32) -> String {
 mod tests {
     use super::*;
     use nsh_core::element::Runtime;
+    use sleeve_core::mock;
 
     /// Signals belong to an engine's reactive graph: on the engine thread a
     /// runner enters it, and here the test does.
@@ -214,62 +974,181 @@ mod tests {
 
     #[test]
     fn a_duration_is_written_as_a_track_length() {
-        assert_eq!(duration(0), "0:00");
-        assert_eq!(duration(9), "0:09");
-        assert_eq!(duration(249), "4:09");
-        assert_eq!(duration(600), "10:00");
+        assert_eq!(duration(0.0), "0:00");
+        assert_eq!(duration(9.4), "0:09");
+        assert_eq!(duration(249.0), "4:09");
+        assert_eq!(duration(600.6), "10:00");
+        assert_eq!(duration(f32::NAN), "0:00");
+        assert_eq!(duration(-5.0), "0:00");
     }
 
     #[test]
-    fn the_state_starts_on_the_listen_tab_with_a_stopped_queue() {
+    fn the_state_starts_on_the_listen_tab_with_nothing_connected() {
         with_runtime(|| {
             let state = AppState::new();
-            assert_eq!(state.tab.get(), Tab::Listen);
-            assert_eq!(state.group.get(), LibraryGroup::Songs);
+            assert_eq!(state.tab(), Tab::Listen);
+            assert_eq!(state.group(), LibraryGroup::Songs);
+            assert_eq!(state.route(), Route::Main);
+            assert_eq!(state.connection(), ConnectionState::Unconfigured);
             assert!(!state.playing());
             assert!(!state.mini_visible());
-            // The hero shows the last thing that played until something plays.
-            let now = state.now();
-            assert_eq!(now.title, "Everything In Its Right Place");
+            assert_eq!(state.now(), None);
+            assert!(state.library().is_empty());
+        });
+    }
+
+    #[test]
+    fn every_failure_has_one_quiet_sentence_and_no_address() {
+        for state in [
+            ConnectionState::Unconfigured,
+            ConnectionState::AuthRefused,
+            ConnectionState::Unreachable,
+            ConnectionState::Trouble,
+        ] {
+            let sentence = state.sentence().expect("a sentence");
+            assert!(!sentence.contains("http"), "{sentence}");
+            assert!(!sentence.contains(':'), "no error codes: {sentence}");
+            assert!(!sentence.chars().any(|c| c.is_ascii_digit()), "{sentence}");
+        }
+        assert_eq!(
+            ConnectionState::Ready {
+                server: "Sonust".to_owned()
+            }
+            .sentence(),
+            None
+        );
+        assert_eq!(ConnectionState::Connecting.sentence(), None);
+        assert!(
+            ConnectionState::Ready {
+                server: String::new()
+            }
+            .is_connected()
+        );
+    }
+
+    #[test]
+    fn a_refused_login_and_a_silent_server_read_differently() {
+        assert_eq!(
+            connection_state_of(&SonustError::from_code(44, "invalid API key")),
+            ConnectionState::AuthRefused
+        );
+        assert_eq!(
+            connection_state_of(&SonustError::new(Kind::Unreachable, "")),
+            ConnectionState::Unreachable
+        );
+        assert_eq!(
+            connection_state_of(&SonustError::from_code(70, "gone")),
+            ConnectionState::Trouble
+        );
+    }
+
+    #[test]
+    fn a_server_introduces_itself_by_name_and_version() {
+        let info = ServerInfo {
+            version: "1.16.1".to_owned(),
+            kind: "sonust".to_owned(),
+            server_version: "0.1.0".to_owned(),
+            open_subsonic: true,
+        };
+        assert_eq!(describe(&info), "Sonust 0.1.0");
+        let bare = ServerInfo::default();
+        assert_eq!(describe(&bare), "Sonust");
+    }
+
+    #[test]
+    fn playing_a_row_starts_the_queue_and_shows_it_in_the_mini_player() {
+        with_runtime(|| {
+            let state = AppState::new();
+            let library = mock::library();
+            let row_three = library.songs[3].clone();
+            state.play_tracks(library.songs.clone(), 3);
+
+            assert!(state.playing());
+            assert!(state.mini_visible());
+            let now = state.now().expect("something is playing");
+            assert!(now.playing);
+            assert_eq!(now.title, row_three.title);
+            assert_eq!(now.mark, row_three.mark());
+            // Nothing is loaded (no server in a test), so nothing sounds and a
+            // quiet line says the stream needs a connection.
+            assert!(!state.playback().sounding);
+            assert_eq!(state.notice().as_deref(), Some("这一首要联网才能播放"));
+        });
+    }
+
+    #[test]
+    fn pausing_keeps_the_mini_player_and_the_track() {
+        with_runtime(|| {
+            let state = AppState::new();
+            let library = mock::library();
+            state.play_tracks(library.songs.clone(), 0);
+            state.pause();
+
+            assert!(!state.playing());
+            assert!(state.mini_visible());
+            let now = state.now().expect("the track stays");
             assert!(!now.playing);
         });
     }
 
     #[test]
-    fn playing_a_library_row_shows_it_in_the_mini_player() {
+    fn next_and_previous_walk_the_queue_the_reducer_built() {
         with_runtime(|| {
             let state = AppState::new();
-            let row_three = state.catalog.library[3].clone();
-            state.play_index(3);
-            assert!(state.playing());
-            assert!(state.mini_visible());
-            let now = state.now();
-            assert!(now.playing);
-            assert_eq!(now.title, row_three.title);
-            assert_eq!(now.mark, row_three.mark());
-        });
-    }
-
-    #[test]
-    fn pausing_keeps_the_mini_player() {
-        with_runtime(|| {
-            let state = AppState::new();
-            state.play_index(3);
-            state.toggle();
-            assert!(!state.playing());
-            assert!(state.mini_visible());
-            // The hero goes back to "继续播放": nothing is playing.
-            assert!(!state.now().playing);
-        });
-    }
-
-    #[test]
-    fn next_walks_the_library() {
-        with_runtime(|| {
-            let state = AppState::new();
-            state.play_index(0);
+            let library = mock::library();
+            state.play_tracks(library.songs.clone(), 0);
             state.next();
-            assert_eq!(state.now().title, state.catalog.library[1].title);
+            assert_eq!(state.now().unwrap().title, library.songs[1].title);
+            state.next();
+            assert_eq!(state.now().unwrap().title, library.songs[2].title);
+            state.previous();
+            assert_eq!(state.now().unwrap().title, library.songs[1].title);
+        });
+    }
+
+    #[test]
+    fn shuffle_and_repeat_are_the_reducers_own_state() {
+        with_runtime(|| {
+            let state = AppState::new();
+            let library = mock::library();
+            state.play_tracks(library.songs.clone(), 0);
+            state.toggle_shuffle();
+            assert!(state.shuffle());
+            // The track playing stays playing.
+            assert_eq!(state.now().unwrap().title, library.songs[0].title);
+            state.toggle_shuffle();
+            assert!(!state.shuffle());
+
+            assert_eq!(state.repeat(), Repeat::Off);
+            state.cycle_repeat();
+            assert_eq!(state.repeat(), Repeat::All);
+            state.cycle_repeat();
+            assert_eq!(state.repeat(), Repeat::One);
+        });
+    }
+
+    #[test]
+    fn choosing_a_library_group_and_an_album_route() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.set_group(LibraryGroup::Albums);
+            assert_eq!(state.group(), LibraryGroup::Albums);
+            // Without a connection there is nothing to fetch, and the album
+            // page is never opened: the grid that opens it is not shown.
+            state.open_album("al-1");
+            assert_eq!(state.route(), Route::Main);
+            assert_eq!(state.album_state(), AlbumState::Loading);
+        });
+    }
+
+    #[test]
+    fn a_connection_missing_a_credential_is_not_a_connection() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.set_server("http://10.0.0.2:4533");
+            state.set_user("admin");
+            state.save_settings();
+            assert_eq!(state.connection(), ConnectionState::Unconfigured);
         });
     }
 }

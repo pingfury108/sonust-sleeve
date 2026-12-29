@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/sleeve-core", "crates/sleeve-ui"]
+members = [
+    "crates/sleeve-core",
+    "crates/sleeve-sonust",
+    "crates/sleeve-store",
+    "crates/sleeve-fixture",
+    "crates/sleeve-ui",
+]
 
 [workspace.package]
 version = "0.1.0"

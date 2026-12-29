@@ -1,0 +1,15 @@
+[package]
+name = "sleeve-fixture"
+description = "A local stand-in for a Sonust server: OpenSubsonic responses, generated audio and cover art. Test and device-verification tooling, not part of the app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "sleeve-fixture"
+path = "src/main.rs"

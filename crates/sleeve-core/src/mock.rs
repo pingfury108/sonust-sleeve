@@ -1,16 +1,16 @@
-//! The mock catalog M0A draws: the same shape a real Sonust library will
-//! have, generated deterministically so screenshots and tests do not move
-//! under us.
+//! A generated library: the fixture the core's tests and the UI's state tests
+//! run against, so no test needs a server.
 //!
-//! Nothing here is fetched or authenticated: M0A runs with no credentials, no
-//! network and no Sonust server. When `sleeve-sonust` lands, its responses
-//! fill the same [`Catalog`] shape ([`crate::model`]) and the UI does not
-//! change.
+//! Nothing here is fetched or authenticated. It has the same shape a real
+//! Sonust library has — string identifiers, covers, a few unplayable rows —
+//! and is generated deterministically, so a test that fails fails the same way
+//! twice.
 
+use crate::library::Library;
 use crate::model::{Album, AlbumId, Artist, ArtistId, Track, TrackId};
 
-/// How many rows the library list of M0A holds: enough that only a recycling
-/// list renders it, which is the point of the screen.
+/// How many rows the generated library holds: enough that only a recycling
+/// list renders it, which is the point of the library screen.
 pub const LIBRARY_ROWS: usize = 10_000;
 
 /// Tracks per album in the generated library.
@@ -20,80 +20,26 @@ const TRACKS_PER_ALBUM: usize = 12;
 /// is exercised against real UI data.
 const UNPLAYABLE_EVERY: usize = 97;
 
-/// Everything the M0A screens draw.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Catalog {
-    /// The track the home hero shows: the last thing that played.
-    pub hero: Track,
-    /// Recently played albums, the home page's horizontal shelf.
-    pub recent_albums: Vec<Album>,
-    /// Recently added albums, the home page's rows.
-    pub recently_added: Vec<Album>,
-    /// The library, [`LIBRARY_ROWS`] rows for the virtualized list.
-    pub library: Vec<Track>,
-    /// Albums of the library, for the album grid of M1.
-    pub albums: Vec<Album>,
-    /// Artists of the library.
-    pub artists: Vec<Artist>,
-}
+/// The generated library.
+pub fn library() -> Library {
+    let songs = songs(LIBRARY_ROWS);
+    let albums = albums_of(&songs);
+    let artists = artists_of(&songs);
 
-impl Catalog {
-    /// The queue over the library: what the mini player of M0A drives.
-    pub fn library_tracks(&self) -> Vec<Track> {
-        self.library.clone()
-    }
-}
+    let recent = albums.iter().take(4).cloned().collect();
+    let newest = albums.iter().skip(4).take(2).cloned().collect();
 
-/// The M0A catalog.
-pub fn catalog() -> Catalog {
-    let library = library(LIBRARY_ROWS);
-    let albums = albums_of(&library);
-    let artists = artists_of(&library);
-
-    let hero_album = album_of("Kid A", "Radiohead", 2000, 0);
-    let hero = Track {
-        id: TrackId(1),
-        title: "Everything In Its Right Place".to_owned(),
-        artist: "Radiohead".to_owned(),
-        album: hero_album.title.clone(),
-        album_id: hero_album.id,
-        duration_secs: 249,
-        playable: true,
-    };
-
-    let recent_albums = vec![
-        hero_album.clone(),
-        album_of("范特西", "周杰伦", 2001, 1),
-        album_of("Grace", "Jeff Buckley", 1994, 2),
-        album_of("OK Computer", "Radiohead", 1997, 3),
-    ];
-    let recently_added = vec![
-        album_of("Blue", "Joni Mitchell", 1971, 4),
-        album_of("Vespertine", "Björk", 2001, 5),
-    ];
-
-    Catalog {
-        hero,
-        recent_albums,
-        recently_added,
-        library,
+    Library {
+        songs,
         albums,
         artists,
-    }
-}
-
-/// A curated album, its id derived from `seed`.
-fn album_of(title: &str, artist: &str, year: u16, seed: u32) -> Album {
-    Album {
-        id: AlbumId(seed),
-        title: title.to_owned(),
-        artist: artist.to_owned(),
-        year,
+        recent,
+        newest,
     }
 }
 
 /// `count` library rows, generated from fixed word lists.
-fn library(count: usize) -> Vec<Track> {
+fn songs(count: usize) -> Vec<Track> {
     let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut tracks = Vec::with_capacity(count);
     for i in 0..count {
@@ -118,11 +64,12 @@ fn library(count: usize) -> Vec<Track> {
         };
 
         tracks.push(Track {
-            id: TrackId(i as u32 + 1),
+            id: TrackId::new(format!("tr-{}", i + 1)),
             title,
             artist: artist.to_owned(),
             album: album_title,
-            album_id: AlbumId(1_000 + album_index),
+            album_id: AlbumId::new(format!("al-{}", 1_000 + album_index)),
+            cover_id: None,
             // 2:15 to 5:34, spread by index rather than by a random generator.
             duration_secs: 135 + ((i * 37) % 200) as u32,
             playable: i % UNPLAYABLE_EVERY != UNPLAYABLE_EVERY - 1,
@@ -142,12 +89,15 @@ fn album_title(index: u32) -> String {
 fn albums_of(library: &[Track]) -> Vec<Album> {
     let mut albums: Vec<Album> = Vec::new();
     for track in library {
-        if albums.last().map(|a| a.id) != Some(track.album_id) {
+        if albums.last().map(|a| &a.id) != Some(&track.album_id) {
+            let seed = albums.len() as u16;
             albums.push(Album {
-                id: track.album_id,
+                id: track.album_id.clone(),
                 title: track.album.clone(),
                 artist: track.artist.clone(),
-                year: 1970 + (track.album_id.0 as u16 % 55),
+                year: 1970 + (seed * 3 % 55),
+                cover_id: None,
+                song_count: TRACKS_PER_ALBUM as u32,
             });
         }
     }
@@ -157,16 +107,16 @@ fn albums_of(library: &[Track]) -> Vec<Album> {
 /// One row per artist, counting albums rather than tracks.
 fn artists_of(library: &[Track]) -> Vec<Artist> {
     let mut artists: Vec<Artist> = Vec::new();
-    let mut counted_album: Option<AlbumId> = None;
+    let mut counted_album: Option<&AlbumId> = None;
     for track in library {
-        if counted_album == Some(track.album_id) {
+        if counted_album == Some(&track.album_id) {
             continue;
         }
-        counted_album = Some(track.album_id);
+        counted_album = Some(&track.album_id);
         match artists.iter_mut().find(|a| a.name == track.artist) {
             Some(existing) => existing.album_count += 1,
             None => artists.push(Artist {
-                id: ArtistId(artists.len() as u32 + 1),
+                id: ArtistId::new(format!("ar-{}", artists.len() + 1)),
                 name: track.artist.clone(),
                 album_count: 1,
             }),
@@ -247,48 +197,54 @@ mod tests {
 
     #[test]
     fn the_library_is_ten_thousand_rows() {
-        let catalog = catalog();
-        assert_eq!(catalog.library.len(), LIBRARY_ROWS);
+        let library = library();
+        assert_eq!(library.songs.len(), LIBRARY_ROWS);
         assert_eq!(
-            catalog.albums.len(),
+            library.albums.len(),
             LIBRARY_ROWS.div_ceil(TRACKS_PER_ALBUM)
         );
     }
 
     #[test]
     fn library_ids_are_unique() {
-        let catalog = catalog();
-        let ids: HashSet<u32> = catalog.library.iter().map(|t| t.id.0).collect();
+        let library = library();
+        let ids: HashSet<String> = library.songs.iter().map(|t| t.id.0.clone()).collect();
         assert_eq!(ids.len(), LIBRARY_ROWS);
     }
 
     #[test]
     fn the_generated_library_is_stable() {
-        // The catalog is generated, not random: two calls agree, so a
+        // The library is generated, not random: two calls agree, so a
         // screenshot of today matches tomorrow's.
-        assert_eq!(catalog(), catalog());
+        assert_eq!(library(), library());
     }
 
     #[test]
     fn some_rows_are_unplayable() {
-        let catalog = catalog();
-        let unplayable = catalog.library.iter().filter(|t| !t.playable).count();
+        let library = library();
+        let unplayable = library.songs.iter().filter(|t| !t.playable).count();
         assert_eq!(unplayable, LIBRARY_ROWS / UNPLAYABLE_EVERY);
     }
 
     #[test]
     fn every_album_and_artist_has_a_mark() {
-        let catalog = catalog();
-        assert!(catalog.recent_albums.iter().all(|a| !a.mark().is_empty()));
-        assert!(catalog.recently_added.iter().all(|a| !a.mark().is_empty()));
-        assert!(catalog.albums.iter().all(|a| !a.mark().is_empty()));
-        assert!(!catalog.hero.mark().is_empty());
+        let library = library();
+        assert!(library.recent.iter().all(|a| !a.mark().is_empty()));
+        assert!(library.newest.iter().all(|a| !a.mark().is_empty()));
+        assert!(library.albums.iter().all(|a| !a.mark().is_empty()));
+        assert!(library.artists.iter().all(|a| !a.mark().is_empty()));
     }
 
     #[test]
-    fn the_catalog_has_a_handful_of_artists_not_ten_thousand() {
-        let catalog = catalog();
-        assert!(catalog.artists.len() <= ARTISTS.len());
-        assert!(catalog.artists.iter().all(|a| a.album_count > 0));
+    fn the_library_has_a_handful_of_artists_not_ten_thousand() {
+        let library = library();
+        assert!(library.artists.len() <= ARTISTS.len());
+        assert!(library.artists.iter().all(|a| a.album_count > 0));
+    }
+
+    #[test]
+    fn the_spotlight_falls_back_to_the_first_album() {
+        let library = library();
+        assert_eq!(library.spotlight(), library.recent.first());
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "sleeve-store"
+description = "Sleeve's settings and credentials on disk: one file in the app's private directory, no nsh, no logging."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
