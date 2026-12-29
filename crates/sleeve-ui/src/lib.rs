@@ -18,6 +18,7 @@
 //!   server without blocking the screen.
 
 mod api;
+mod host;
 mod icons;
 mod media;
 mod pages;
@@ -50,6 +51,9 @@ pub fn App() -> impl IntoElement {
     // A headset button or a lock screen control reaches the same queue the
     // screen does, for as long as the app runs.
     state.listen_for_media_keys();
+    // And the Android host's player, which is what plays in the background
+    // where there is one (`apps/android`).
+    state.listen_for_host_events();
 
     let shell = state.clone();
     let content = move || {

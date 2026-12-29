@@ -7,6 +7,14 @@
   "root": "App",
   "theme": "theme.json",
   "appearance": "dark",
+  "capabilities": {
+    "network": {
+      "hosts": ["*"]
+    },
+    "audio": true,
+    "mediaSession": true,
+    "host": ["player.hello", "player.sync"]
+  },
   "android": {
     "usesCleartextTraffic": true
   }

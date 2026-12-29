@@ -303,6 +303,61 @@ impl Queue {
         self.repeat
     }
 
+    /// The queue a plan restores, for an app that is not the one that made
+    /// it: `tracks` as the queue holds them, `order` their play order, where
+    /// playback is, and how it stands.
+    ///
+    /// `None` unless `order` is a permutation of the tracks and `cursor` is a
+    /// position in it: a plan from outside is checked before it is trusted,
+    /// so a queue is never left in a state its own rules could not produce.
+    pub fn restore(
+        tracks: Vec<Track>,
+        order: Vec<usize>,
+        cursor: usize,
+        repeat: Repeat,
+        shuffle: bool,
+        playing: bool,
+    ) -> Option<Self> {
+        let len = tracks.len();
+        if order.len() != len || (len > 0 && cursor >= len) {
+            return None;
+        }
+        let mut seen = vec![false; len];
+        for index in &order {
+            if *index >= len || seen[*index] {
+                return None;
+            }
+            seen[*index] = true;
+        }
+        Some(Self {
+            tracks,
+            order,
+            cursor: if len == 0 { 0 } else { cursor },
+            repeat,
+            shuffle,
+            playing: playing && len > 0,
+            seed: DEFAULT_SEED,
+        })
+    }
+
+    /// Moves the cursor to `position` of the play order **without** applying
+    /// the queue's own rules, and says whether it moved.
+    ///
+    /// This is for a playback host that already played what the queue's plan
+    /// gave it — a media key, the lock screen, the end of a track — and is
+    /// now reporting where it is. The rules stay here: a host does not get to
+    /// choose a track, it is only followed to one (`position` out of range
+    /// moves nothing).
+    pub fn follow(&mut self, position: usize, playing: bool) -> bool {
+        if position >= self.order.len() {
+            return false;
+        }
+        let moved = self.cursor != position || self.playing != (playing && !self.tracks.is_empty());
+        self.cursor = position;
+        self.playing = playing && !self.tracks.is_empty();
+        moved
+    }
+
     /// Starts the row at `position` of the play order.
     fn start(&mut self, position: usize) -> Advance {
         self.cursor = position;
@@ -464,6 +519,75 @@ mod tests {
         assert!(!queue.playing());
         assert_eq!(queue.repeat(), Repeat::Off);
         assert!(!queue.shuffle());
+    }
+
+    #[test]
+    fn a_plan_is_restored_only_when_its_order_is_a_real_one() {
+        let tracks: Vec<Track> = (0..3).map(|i| track(i, true)).collect();
+
+        let restored = Queue::restore(tracks.clone(), vec![2, 0, 1], 1, Repeat::All, true, true)
+            .expect("a permutation of the tracks");
+        assert_eq!(restored.order(), &[2, 0, 1]);
+        assert_eq!(restored.cursor(), 1);
+        assert_eq!(playing(&restored), Some(0));
+        assert_eq!(restored.repeat(), Repeat::All);
+        assert!(restored.shuffle());
+        assert!(restored.playing());
+        assert_eq!(ids(&restored), vec!["tr-0", "tr-1", "tr-2"]);
+
+        // Not a permutation: a track twice, a track missing, a row no queue has.
+        assert!(
+            Queue::restore(tracks.clone(), vec![0, 0, 1], 0, Repeat::Off, false, true).is_none()
+        );
+        assert!(Queue::restore(tracks.clone(), vec![0, 1], 0, Repeat::Off, false, true).is_none());
+        assert!(
+            Queue::restore(tracks.clone(), vec![0, 1, 9], 0, Repeat::Off, false, true).is_none()
+        );
+        // A cursor outside the play order.
+        assert!(
+            Queue::restore(tracks.clone(), vec![0, 1, 2], 3, Repeat::Off, false, true).is_none()
+        );
+        // An empty queue is restored, stopped, with no cursor to speak of.
+        let empty =
+            Queue::restore(Vec::new(), Vec::new(), 0, Repeat::Off, false, true).expect("empty");
+        assert!(!empty.playing());
+        assert_eq!(empty.current(), None);
+    }
+
+    #[test]
+    fn a_restored_queue_plays_on_by_its_own_rules() {
+        let tracks: Vec<Track> = (0..3).map(|i| track(i, true)).collect();
+        let mut queue = Queue::restore(tracks, vec![2, 0, 1], 1, Repeat::Off, false, true).unwrap();
+        // The cursor was on `tr-0` (position 1 of the play order); next is the
+        // row after it in that same order.
+        assert_eq!(queue.next(), Advance::Started(id(1)));
+        assert_eq!(queue.next(), Advance::Ended);
+        assert!(!queue.playing());
+    }
+
+    #[test]
+    fn following_a_host_is_not_the_queue_deciding() {
+        let mut queue = Queue::new((0..4).map(|i| track(i, true)).collect());
+        queue.play_index(0);
+
+        // A host that moved to position 3 (a media key, a track ending).
+        assert!(queue.follow(3, true));
+        assert_eq!(playing(&queue), Some(3));
+        assert!(queue.playing());
+
+        // Position 1 holds an unplayable row: following it does not skip it
+        // (the host already made that call), while `play_index` would have.
+        let mut with_broken: Vec<Track> = (0..4).map(|i| track(i, true)).collect();
+        with_broken[1].playable = false;
+        let mut queue = Queue::new(with_broken);
+        assert!(queue.follow(1, false));
+        assert_eq!(playing(&queue), Some(1));
+        assert!(!queue.playing());
+        assert!(
+            !queue.follow(9, true),
+            "a position outside the order moves nothing"
+        );
+        assert_eq!(playing(&queue), Some(1));
     }
 
     #[test]

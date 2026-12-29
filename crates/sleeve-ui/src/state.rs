@@ -11,16 +11,18 @@
 //!   decoder's events, never from a timer here; the screens draw what the
 //!   player reported.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
+use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use sleeve_core::{AlbumDetail, Library, Queue, Repeat, SearchResults, Track};
 use sleeve_sonust::{Kind, Secret, ServerInfo, SonustError, Target};
 use sleeve_store::{Connection, Store};
 
 use crate::api::Api;
+use crate::host;
 use crate::icons::Icon;
 use crate::media;
 use crate::player::{PlayerEvent, PlayerHost};
@@ -271,6 +273,14 @@ struct Inner {
     queue: Signal<Queue>,
     started: Signal<bool>,
     playback: Signal<Playback>,
+    /// Whether an Android host (Media3, in `apps/android`) is playing: the
+    /// plan goes to it instead of to nsh's own `audio_player`.
+    host: Signal<bool>,
+    /// The queue's revision: one more each time the play order changes, so
+    /// the host is only sent a whole queue when it has to be.
+    queue_rev: Cell<u64>,
+    /// The revision the host was last sent (0: it was never sent one).
+    host_rev: Cell<u64>,
     /// The id of the track whose stream is loaded, so a re-selection of the
     /// same track resumes instead of reloading.
     loaded: RefCell<Option<String>>,
@@ -307,6 +317,9 @@ impl AppState {
                 queue: signal_with(Queue::new(Vec::new()), SignalEquals::Never),
                 started: signal(false),
                 playback: signal(Playback::default()),
+                host: signal(false),
+                queue_rev: Cell::new(1),
+                host_rev: Cell::new(0),
                 loaded: RefCell::new(None),
                 form_server: signal(saved.server.clone()),
                 form_user: signal(saved.user.clone()),
@@ -317,6 +330,7 @@ impl AppState {
             }),
         };
         state.hello();
+        state.probe_host();
         state
     }
 
@@ -330,6 +344,80 @@ impl AppState {
         media::action_handler(MediaSessionAction::Pause, move || pause.pause());
         let stop = self.clone();
         media::action_handler(MediaSessionAction::Stop, move || stop.pause());
+    }
+
+    /// Hears the Android host's player (`apps/android`, Media3) for as long as
+    /// the app runs: what it is playing, how far in, and which track it moved
+    /// to when a media key or the end of a track moved it.
+    ///
+    /// The messages are registered by the app's root, whose owner lives as
+    /// long as the screen does.
+    pub fn listen_for_host_events(&self) {
+        let state = self.clone();
+        on_host_event("player.state", move |data| state.host_state(data));
+    }
+
+    /// Asks whether an Android host is playing for this build of the app.
+    ///
+    /// The plain nsh runtime (`nsh package --target android`) answers nothing
+    /// and nsh's own `audio_player` stays in charge; `apps/android` answers
+    /// with what it is playing, which is what a screen rebuilt while the
+    /// service played on needs to show where the music is.
+    fn probe_host(&self) {
+        // Without an engine there is no channel to ask on — and nothing to
+        // ask (a unit test drives this state with no host at all).
+        if nsh_core::element::try_os().is_none() {
+            return;
+        }
+        let state = self.clone();
+        app_task(async move {
+            let Some(hello) = host::hello().await else {
+                return;
+            };
+            state.inner.host.set(true);
+            if let Some(snapshot) = host::snapshot_of(&hello) {
+                state.restore(&snapshot);
+            }
+        });
+    }
+
+    /// Whether the Android host is playing instead of nsh's own player.
+    pub fn has_host(&self) -> bool {
+        self.inner.host.get()
+    }
+
+    /// Puts the screen back where the host's music is: the queue, the track
+    /// and the position, as it was before the app was killed.
+    fn restore(&self, snapshot: &host::Snapshot) {
+        // The host's playlist is the play order, so the tracks come back in
+        // it and the order is the identity: `next` and `previous` then walk
+        // exactly the way the host's playlist does.
+        let order: Vec<usize> = (0..snapshot.tracks.len()).collect();
+        let Some(queue) = Queue::restore(
+            snapshot.tracks.clone(),
+            order,
+            snapshot.cursor,
+            snapshot.repeat,
+            snapshot.shuffle,
+            snapshot.playing,
+        ) else {
+            return;
+        };
+        self.inner.queue.set(queue);
+        // The host already holds this queue: nothing is sent until the user
+        // changes something.
+        let rev = snapshot.rev.max(self.inner.queue_rev.get());
+        self.inner.queue_rev.set(rev);
+        self.inner.host_rev.set(rev);
+        self.inner.started.set(true);
+        self.inner.playback.update(|playback| {
+            playback.position = snapshot.position_ms as f32 / 1000.0;
+            playback.buffering = false;
+            playback.sounding = snapshot.playing;
+            if snapshot.duration_ms > 0 {
+                playback.duration = snapshot.duration_ms as f32 / 1000.0;
+            }
+        });
     }
 
     /// Connects if there is a saved connection.
@@ -694,6 +782,7 @@ impl AppState {
             return;
         }
         self.inner.queue.set(Queue::new(tracks));
+        self.bump_rev();
         self.inner.queue.update(|queue| {
             queue.play_index(index);
         });
@@ -707,6 +796,7 @@ impl AppState {
             return;
         }
         self.inner.queue.set(Queue::new(tracks));
+        self.bump_rev();
         self.inner.queue.update(|queue| {
             if shuffle {
                 queue.set_shuffle(true);
@@ -747,6 +837,11 @@ impl AppState {
         self.inner.queue.update(|queue| {
             queue.pause();
         });
+        if self.has_host() {
+            // The host owns the sound: it is told, not switched off here.
+            self.carry_out();
+            return;
+        }
         self.inner.player.pause();
         media::set_playing(false);
     }
@@ -773,6 +868,11 @@ impl AppState {
             let on = !queue.shuffle();
             queue.set_shuffle(on);
         });
+        if self.has_host() {
+            // The order is the queue's: a host playing it is sent the new one.
+            self.bump_rev();
+            self.carry_out();
+        }
     }
 
     /// Steps the end-of-queue mode: off, all, one.
@@ -780,6 +880,11 @@ impl AppState {
         self.inner.queue.update(|queue| {
             queue.cycle_repeat();
         });
+        if self.has_host() {
+            // Where the queue ends is the reducer's rule; the host is only
+            // told which mode it is in.
+            self.carry_out();
+        }
     }
 
     /// Seeks to `ratio` (0 to 1) of the current track.
@@ -797,7 +902,11 @@ impl AppState {
             return;
         }
         let to = (ratio.clamp(0.0, 1.0) * duration).max(0.0);
-        self.inner.player.seek(to);
+        if self.has_host() {
+            self.host_plan(Some((to * 1000.0).round() as u64));
+        } else {
+            self.inner.player.seek(to);
+        }
         self.inner.playback.update(|playback| {
             playback.position = to;
         });
@@ -814,9 +923,18 @@ impl AppState {
         self.carry_out();
     }
 
+    /// One more revision of the queue: the next plan carries its tracks.
+    fn bump_rev(&self) {
+        self.inner.queue_rev.set(self.inner.queue_rev.get() + 1);
+    }
+
     /// Carries out what the reducer just decided: load and start the track it
     /// moved to, resume the one already loaded, or stop.
     fn carry_out(&self) {
+        if self.has_host() {
+            self.host_plan(None);
+            return;
+        }
         let (playing, current) = self
             .inner
             .queue
@@ -858,6 +976,109 @@ impl AppState {
             self.inner.player.play(url, move |event| state.heard(event));
         }
         media::set_playing(true);
+    }
+
+    // ── the Android host's player ─────────────────────────────────────────
+
+    /// Hands the Android host what the reducer decided: the play order and
+    /// where it is, the end-of-queue mode, whether it plays — and the queue
+    /// itself when that is what changed.
+    ///
+    /// `seek_ms` asks the host to move inside the current track instead.
+    fn host_plan(&self, seek_ms: Option<u64>) {
+        let (playing, cursor, repeat, shuffle, order, tracks) = self.inner.queue.with(|queue| {
+            (
+                queue.playing(),
+                queue.cursor(),
+                queue.repeat(),
+                queue.shuffle(),
+                queue.order().to_vec(),
+                queue.tracks().to_vec(),
+            )
+        });
+
+        // Nothing left to play: the host is told to forget the queue rather
+        // than left holding one the app no longer has.
+        if tracks.is_empty() {
+            let rev = self.inner.queue_rev.get();
+            self.inner.host_rev.set(rev);
+            self.send_plan(host::cleared(rev));
+            return;
+        }
+
+        let rev = self.inner.queue_rev.get();
+        let changed = self.inner.host_rev.get() != rev;
+        let items: Option<Vec<JsonValue>> = changed.then(|| {
+            let api = self.inner.api.borrow().clone();
+            order
+                .iter()
+                .map(|index| {
+                    let track = &tracks[*index];
+                    let url = api
+                        .as_ref()
+                        .map(|api| api.stream_url(track.id.as_str()))
+                        .unwrap_or_default();
+                    let art = api
+                        .as_ref()
+                        .and_then(|api| api.cover_url(track.cover_id.as_deref(), 512));
+                    host::track_json(track, &url, art.as_deref())
+                })
+                .collect()
+        });
+        if changed {
+            self.inner.host_rev.set(rev);
+        }
+
+        let plan = host::plan(
+            rev,
+            items.as_deref(),
+            cursor,
+            repeat,
+            shuffle,
+            playing,
+            seek_ms,
+        );
+        if playing {
+            // Anything the host is playing shows in the mini player from now
+            // on, as it does with nsh's own player.
+            self.inner.started.set(true);
+        }
+        self.send_plan(plan);
+    }
+
+    /// Sends one plan to the host, off the screen's own thread of work.
+    fn send_plan(&self, plan: JsonValue) {
+        app_task(async move {
+            host::sync(plan).await;
+        });
+    }
+
+    /// What the Android host's player reported.
+    fn host_state(&self, data: &JsonValue) {
+        let Some(state) = host::state_of(data) else {
+            return;
+        };
+        // The clock is the decoder's; the screens draw what it said.
+        self.inner.playback.update(|playback| {
+            playback.position = state.position_ms as f32 / 1000.0;
+            playback.buffering = state.buffering;
+            playback.sounding = state.playing;
+            if state.duration_ms > 0 {
+                playback.duration = state.duration_ms as f32 / 1000.0;
+            }
+        });
+
+        let Some(cursor) = state.cursor else {
+            return;
+        };
+        // The host moved the queue: a media key, the lock screen, or the end
+        // of a track, which is the host carrying out the plan the reducer
+        // gave it. The queue follows to where it is — without deciding
+        // anything, and without sending the host a plan back.
+        self.inner.queue.update(|queue| {
+            queue.follow(cursor, state.playing);
+        });
+        self.inner.started.set(true);
     }
 
     /// What the player reported.

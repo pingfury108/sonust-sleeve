@@ -4,7 +4,7 @@
 
 Sleeve 是 [Sonust](https://github.com/pingfury108/sonust) 音乐服务的客户端。它把唱片封面当作主角：3 pt 圆角、发丝线、没有卡片的版面，深色为默认，浅色模式跟随系统。
 
-Sonust 是服务端，本仓库只包含客户端。当前状态是 **M1：连真实 Sonust、浏览、搜索、点歌、真实出声**——
+Sonust 是服务端，本仓库只包含客户端。当前状态是 **M0B：连真实 Sonust、浏览、搜索、点歌，真实出声，并且能后台播放** ——
 在真机上用本地 fixture 服务器实测过（见 [docs/evidence/README.md](docs/evidence/README.md)）。
 
 ## 技术路线
@@ -12,52 +12,63 @@ Sonust 是服务端，本仓库只包含客户端。当前状态是 **M1：连�
 UI 用 **nsh 的全 Rust 方式**：组件、状态、主题都是 Rust，没有 TSX，生产 UI 不引入 JavaScript 运行时（不链接 QuickJS）。
 
 - [nsh](https://nsh.dev)（Native Shell）把同一份 Rust 代码渲染成各平台的原生视图；Android 上是真实的 Android view 与 `StaticLayout` 文本。
-- 仓库是 Cargo workspace，业务逻辑与 UI 分成两个 crate，见 [docs/PLAN.md](docs/PLAN.md)。
+- 后台播放由一个**薄的 Android 宿主**提供：`apps/android` 用 nsh 的 `NshView` 挂载 Rust 界面，自己只加 Media3 的 `ExoPlayer` 与一个 `MediaSessionService`（前台服务、通知、媒体键）。界面一行 Java 也没有，播放器一行 TSX 也没有。
 
 ```
 crates/
-  sleeve-core/    纯 Rust：领域模型、曲库快照、播放队列 reducer。不依赖 nsh。
-  sleeve-sonust/  纯 Rust：OpenSubsonic 协议（URL、认证、解析、错误类型）。
+  sleeve-core/    纯 Rust：领域模型、曲库快照、播放队列 reducer（含 restore / follow）。不依赖 nsh。
+  sleeve-sonust/  纯 Rust：OpenSubsonic 协议（URL、认证、解析、错误类型）与自己的 HTTP/1.1 客户端。
   sleeve-store/   纯 Rust：连接配置与凭据（app 私有目录，0600）。
   sleeve-fixture/ 测试与设备验证用的 Sonust 替身（真实 HTTP，生成 WAV/PNG）。
-  sleeve-ui/      nsh 全 Rust UI：主题 token、图标、组件、页面、播放器与媒体会话。
+  sleeve-ui/      nsh 全 Rust UI：主题 token、图标、组件、页面、应用状态；host.rs 是到 Android 宿主的桥。
+apps/android/     Android 宿主：MainActivity（挂 NshView）、PlaybackService（Media3）、SleevePlayer、PlayerBridge。
+scripts/          android-app.sh（构建宿主 APK）、nsh-runtime.sh（取 nsh 的 Android 运行时 jar）。
 theme.json       Sleeve 的明暗设计 token（nsh 读取的 shadcn 风格 cssVars）。
-nsh.json         应用清单：id top.pingfury.sleeve、根组件 App、主题与外观。
+nsh.json         应用清单：id top.pingfury.sleeve、根组件 App、主题、capabilities。
 docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 ```
 
-## 当前状态（M1）
+## 当前状态（M0B）
 
-真机上已实测通过：配置服务器 →「测试连接」→「保存并连接」→ 拉曲库 → 开专辑 →「播放」，
-音频由系统的 `android.media.MediaPlayer` 解码出声（`dumpsys audio` 里 `state:started`），
-媒体会话为 `PLAYING` 并带 metadata。未验证的部分写在 `docs/evidence/README.md` 的「未验证」一节：
-正在播放页的进度截图、后台/息屏继续播放、锁屏与通知上的控制。已经具备的：
+真机上实测通过（证据与原始输出在 [docs/evidence/README.md](docs/evidence/README.md)）：
 
-- **设置页**：服务器地址、用户名、API Key（推荐）或账号密码（`t`/`s` 盐值 token）、
-  「测试连接」与「保存并连接」。凭据写在 app 私有目录的 `connection.json`（0600），
-  不进日志、不进仓库、不上主界面。
-- **真实曲库**：`search3` 拉全库（歌曲 / 专辑 / 艺人）+ `getAlbumList2` 拉最近添加与最近播放；
-  「听」页有继续播放 hero（真实进度）、最近播放架、最近添加行；「曲库」页是虚拟化的
-  歌曲列表与两列专辑网格；「搜索」页输入关键字走 `search3`；专辑页有播放 / 随机播放与曲目表。
-- **真实播放**：nsh 的 `audio_player` 流式播放（Android 上是 `android.media.MediaPlayer`），
-  一个音轨一个播放器，进度来自解码器的真实事件（约 250ms 一次）。
-- **正在播放页**：封面、标题、可点按定位的进度轨道、退出 / 上一首 / 播放暂停 / 下一首 /
-  随机 / 循环（三态：关 → 全部 → 单曲）、队列页，迷你播放器带一条进度线。
-- **队列规则**：仍由 `sleeve-core` 的 reducer 独占——上一首 / 下一首 / 随机 / 循环 /
-  队列两端 / 不可播放跳过都在那里，并有单元测试；UI 只执行 reducer 的决定。
-- **系统媒体控制**：通过 nsh 的 `media_session` 注册（Android 上是 `MediaSession` +
-  `MediaStyle` 通知），播放 / 暂停 / 停止键会回到同一个队列。
+- **后台播放**：点歌出声后按 Home，播放继续并越过曲末换曲；息屏 52 秒仍在播放并换曲。
+  系统侧：`dumpsys media_session` → `state=PLAYING(3)` 带 `metadata`，`dumpsys audio` →
+  `AudioTrack state:started`，`PlaybackService` → `isForeground=true`。
+- **通知与媒体键**：下拉通知栏有媒体卡片（封面、曲名、艺人、上一首/暂停、进度条）；
+  `cmd media_session dispatch pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）
+  真实改变系统状态与曲目；回到 App 时界面停在宿主所在的那一首。
+- **连接、浏览、点歌、出声**：设置页配服务器 →「测试连接」→「保存并连接」→ 曲库 / 搜索 /
+  专辑 → 点歌，流式播放（明文 `http://` 与 `https://` 都支持）。
 
-还没做的（见 `docs/PLAN.md`）：歌词、收藏、下载与离线、歌单、后台播放的长期驻留
-（nsh 0.11.1 没有前台播放服务，Media3 也不在其 Android 运行时里）。
+还没做的（见 [docs/PLAN.md](docs/PLAN.md)）：歌词、收藏、下载与离线、歌单、应用图标与启动图；
+凭据仍在 app 私有目录（0600）而不是 Android Keystore。M0B 这一节里**没有**验证的项目
+（锁屏 keyguard 截图、通知栏按钮点按、耳机拔出、来电打断、蓝牙媒体键、杀进程后重开恢复）
+逐条写在 `docs/evidence/README.md` 里。
 
-### 两条网络通路（为什么 `http://` 不用系统栈）
+### 播放是怎么分工的
 
-Android 的明文策略会拦住 `HttpURLConnection` 上的 `http://`——nsh 的 `fetch` 和播放器的
-`MediaHTTPService` 都走那条栈。所以：`http://` 的接口请求由 `sleeve-sonust` 自己的 HTTP/1.1
-客户端在阻塞线程上发送（`sleeve-ui` 的 `api.rs`），`https://` 仍走 `nsh` 的 `fetch`
-（系统的 TLS、代理、证书库）；播放器的流地址是明文时，靠 `nsh.json` 的
-`android.usesCleartextTraffic`（nsh 0.11.1 没有按构建区分清单的开关，取舍见 `docs/PLAN.md`）。
+- **队列规则只有一处**：`sleeve-core` 的 reducer。它决定放什么、下一首是谁、随机与循环、
+  队列两端怎么办、不可播放的行怎么跳过。
+- **界面**（`crates/sleeve-ui`）把 reducer 的决定变成一个**计划**（播放顺序、cursor、
+  repeat、是否播放，每首的流地址与封面地址），经 nsh 的 host channel 交给宿主
+  （`player.sync`）；宿主回报它真正知道的：是否在出声、位置、时长、以及媒体键或曲末
+  推进到哪一首（`player.state`）。进度的时钟是解码器的，不是界面画的。
+- **宿主**（`apps/android`）只执行计划：把计划变成一个 Media3 播放列表，用
+  `REPEAT_MODE_*` 表示 reducer 给的 repeat 模式；它能在没有 App 界面的情况下接着放，
+  因为播放列表就在它手里。
+
+### 两条构建路径
+
+| 路径 | 命令 | 播放器 | 用途 |
+|---|---|---|---|
+| **Android 宿主（默认）** | `scripts/android-app.sh` | Media3 `ExoPlayer` + `MediaSessionService`（前台服务、通知、后台） | 真机与发布 |
+| 纯 nsh 运行时 | `nsh package --target android --abi arm64-v8a --run` | nsh 的 `audio_player` + `media_session` | 快速迭代 UI（不必过 Gradle） |
+
+两条路径共用同一份 Rust 代码与同一个应用 id。应用启动时问宿主在不在（`player.hello`）：
+有宿主就用 Media3，没有就退回 nsh 自己的播放器 —— 所以 `nsh package` 出来的 APK 也能连通、
+浏览、出声，只是没有后台服务。**注意两条路径的 APK 同名，会互相覆盖安装**（同一个 debug 签名，
+数据保留）。
 
 ### 连一个本地 Sonust（不用真实凭据）
 
@@ -73,7 +84,7 @@ adb reverse tcp:4533 tcp:4533          # 手机通过数据线访问构建机的
 （fixture 的默认值），点「测试连接」→「连接正常」，再点「保存并连接」。
 
 `SLEEVE_FIXTURE_LOG=1` 让 fixture 每收到一个请求打印一行（`GET /rest/stream.view -> 200, 1323044 bytes`），
-不带 query，所以不含凭据。真机上的完整复现步骤、实际日志和未验证项见
+不带 query，所以不含凭据。真机上的完整复现步骤、实际输出和未验证项见
 [docs/evidence/README.md](docs/evidence/README.md)。
 
 ## 环境
@@ -83,7 +94,9 @@ adb reverse tcp:4533 tcp:4533          # 手机通过数据线访问构建机的
 | nsh CLI | **0.11.1** | 本地与构建机固定同一版本；`nsh --version` 应显示 `0.11.1` |
 | Rust | 1.99.1（nsh 要求 ≥ 1.97） | Android 目标需要 `rustup target add aarch64-linux-android` |
 | Android SDK | platforms;android-36 + build-tools + platform-tools | `ANDROID_HOME` 指向 SDK |
-| JDK | 21 | 打包 APK 需要 `java` 在 PATH 上 |
+| JDK | 21 | 宿主 APK 用 Gradle 打，Java 17 字节码 |
+| Gradle | 8.14.6 + AGP 8.13.2 | 只有 `apps/android` 需要 |
+| Media3 | 1.8.0（`media3-exoplayer`、`media3-session`） | 由 Gradle 解析 |
 
 安装 nsh（固定版本）：
 
@@ -97,30 +110,47 @@ nsh --version   # nsh 0.11.1
 纯 Rust 的检查与测试，不需要 Android 环境：
 
 ```sh
-cargo check --workspace
+cargo check --workspace --all-targets
 cargo test --workspace
-# sleeve-core 32、sleeve-fixture 20、sleeve-sonust 32 + 9（对 fixture 的真 HTTP）、
-# sleeve-store 7、sleeve-ui 11 —— 共 111 项
+# sleeve-core 35、sleeve-fixture 20、sleeve-sonust 32 + 9（对 fixture 的真 HTTP）、
+# sleeve-store 7、sleeve-ui 15 —— 共 118 项
+nsh check                                  # 校验 nsh.json / capabilities 与 Rust crate
 ```
 
-Android：
+Android 宿主 APK（默认路径）：
 
 ```sh
 export ANDROID_HOME="$HOME/Android/Sdk"
-nsh run --target android                 # 构建 libnsh.so、安装并启动
-nsh package --target android --run       # 出 .nsh/out/Sleeve.apk，安装并启动
-nsh package --target android --abi arm64-v8a --run   # 只打设备需要的 ABI，省掉另一轮交叉编译
+export JAVA_HOME="$HOME/.local/share/mise/installs/java/temurin-21"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+
+scripts/android-app.sh                  # → apps/android/app/build/outputs/apk/debug/app-debug.apk
+scripts/android-app.sh --install        # 顺便 adb install 并启动
 ```
 
-首次交叉编译 nsh 的整套 crates 大约 13 分钟（arm64-v8a），之后增量重建 `libnsh.so` 不到 1 秒。
+脚本做两件事：先 `nsh package --target android --abi arm64-v8a` 把 `crates/sleeve-ui` 编成
+`libnsh.so`（再从 APK 里取出来放在 `apps/android/app/src/main/jniLibs/`），然后用 Gradle 打宿主。
+Gradle 不编 Rust，nsh 也不碰 Java。两个构建产物都不入库：`libnsh.so` 由脚本现做，nsh 的 Java
+运行时（`NshView` 所在的 `classes.jar`，来自 nsh v0.11.1 的官方 `nsh-embed-android.zip`，
+带 sha256 校验）由 `scripts/nsh-runtime.sh` 取到 `apps/android/app/libs/`。
 
-`nsh.json` 的 `rust` 指向 `crates/sleeve-ui`，`root` 是 `App`；`nsh` 自己生成目标平台的 runner，本仓库不需要 desktop 平台依赖，也不提交任何构建产物（`.gitignore` 已含 `.nsh/`、`target/`）。
+纯 nsh 打包（开发用另一条路径）：
 
-设备验证（`docs/evidence/` 下有 M0A 的截图证据，见其中的 README）：
+```sh
+nsh run --target android                              # 构建 libnsh.so、安装并启动
+nsh package --target android --abi arm64-v8a --run    # 出 .nsh/out/Sleeve.apk
+```
+
+首次交叉编译 nsh 的整套 crates 大约 13 分钟（arm64-v8a），之后增量重建 `libnsh.so` 不到 1 秒；
+Gradle 那一步首次要下 Media3、AGP 等依赖，之后 20 秒左右。
+
+设备验证（`docs/evidence/` 下有截图、日志与其中的 README）：
 
 ```sh
 adb devices
 adb exec-out screencap -p > screen.png
+adb shell dumpsys media_session | grep -A 12 'androidx.media3.session.id.sleeve'
+adb shell dumpsys audio | grep "u/pid:$(adb shell pidof top.pingfury.sleeve)"
 ```
 
 ## 许可证

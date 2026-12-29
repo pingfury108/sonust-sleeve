@@ -1,0 +1,69 @@
+# M0B device evidence, captured Tue Dec 29 10:00:16 AM UTC 2026
+
+## adb devices
+List of devices attached
+adb-806b8678-9H0lQb._adb-tls-connect._tcp	device
+
+
+## media_session (Sleeve session block)
+    androidx.media3.session.id.sleeve top.pingfury.sleeve/androidx.media3.session.id.sleeve (userId=0)
+      ownerPid=2752, ownerUid=10304, userId=0
+      package=top.pingfury.sleeve
+      launchIntent=PendingIntent{4ab0c90: PendingIntentRecord{5ff6c56 top.pingfury.sleeve startActivity (allowlist: 9b2a556:+30s0ms/0/NOTIFICATION_SERVICE/NotificationManagerService)}}
+      mediaButtonReceiver=MBR {pi=null, componentName=ComponentInfo{top.pingfury.sleeve/androidx.media3.session.MediaButtonReceiver}, type=1, pkg=top.pingfury.sleeve}
+      active=true
+      flags=7
+      rating type=0
+      controllers: 8
+      state=PlaybackState {state=STOPPED(1), position=40004, buffered position=40000, speed=0.0, updated=2080830586, actions=7339997, custom actions=[], active item id=7, error=null}
+      audioAttrs=AudioAttributes: usage=USAGE_MEDIA content=CONTENT_TYPE_MUSIC flags=0x800 tags= bundle=null
+      volumeType=LOCAL, controlType=ABSOLUTE, max=0, current=0, volumeControlId=null
+      metadata: size=10, description=The Rip IX, Björk, Hollow Chapel
+      queueTitle=null, size=8
+Record for full_user=11
+  Volume key long-press listener: null
+  Volume key long-press listener package: 
+  Media key listener: null
+  Media key listener package: 
+  OnMediaKeyEventDispatchedListener: added 0 listener(s)
+  OnMediaKeyEventSessionChangedListener: added 0 listener(s)
+  Last MediaButtonReceiver: null
+  Media button session is null
+
+## audio (AudioPlaybackConfiguration of pid 10304)
+  AudioPlaybackConfiguration piid:495 deviceId:3 type:android.media.AudioTrack u/pid:10304/2752 state:stopped attr:AudioAttributes: usage=USAGE_MEDIA content=CONTENT_TYPE_MUSIC flags=0xA00 tags= bundle=null sessionId:1169 mutedState:streamVolume  FormatInfo{isSpatialized=false, channelMask=0x1, sampleRate=22050}
+
+## notification record
+    NotificationRecord(0x06376eda: pkg=top.pingfury.sleeve user=UserHandle{0} id=1001 tag=null importance=2 key=0|top.pingfury.sleeve|1001|null|10304 bbbc=0: Notification(channel=default_channel_id shortcut=null contentView=null vibrate=null sound=null defaults=0x0 flags=0x68 color=0x00000000 category=transport groupKey=media3_group_key actions=2 vis=PUBLIC))
+      uid=10304 userId=0
+      opPkg=top.pingfury.sleeve
+      icon=Icon(typ=RESOURCE pkg=top.pingfury.sleeve id=0x7f04004a)
+      flags=0x68
+      originalFlags=0x48
+      pri=0
+      key=0|top.pingfury.sleeve|1001|null|10304
+      seen=false
+      groupKey=0|top.pingfury.sleeve|g:media3_group_key
+      notification=
+            fullscreenIntent=null
+            contentIntent=PendingIntent{ffccf0b: PendingIntentRecord{5ff6c56 top.pingfury.sleeve startActivity (allowlist: 9b2a556:+30s0ms/0/NOTIFICATION_SERVICE/NotificationManagerService)}}
+
+## service (foreground)
+  * ServiceRecord{5bfcb94 u0 top.pingfury.sleeve/.PlaybackService}
+    isForeground=true foregroundId=1001 types=00000002 foregroundNoti=Notification(channel=default_channel_id shortcut=null contentView=null vibrate=null sound=null defaults=0x0 flags=0x68 color=0x00000000 category=transport groupKey=media3_group_key actions=2 vis=PUBLIC)
+
+## logcat (Sleeve tag, last 40)
+
+## fixture request log (tail 12)
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 206, 1764000 bytes, Range: bytes=44-
+GET /rest/stream.view -> 200, 1764044 bytes
+GET /rest/stream.view -> 206, 1764000 bytes, Range: bytes=44-
+GET /rest/stream.view -> 200, 1764044 bytes

@@ -1,0 +1,161 @@
+# M0B device run — Sleeve's Android host on the real device
+
+Device: adb-806b8678-9H0lQb._adb-tls-connect._tcp (MIUI, Android 16, 1080x2400)
+Build machine: the Linux build host, nsh 0.11.1, JDK 21, Gradle 8.14.6
+Server: the repository's own fixture, plain HTTP, over `adb reverse`
+
+```
+SLEEVE_FIXTURE_LOG=1 ./target/release/sleeve-fixture --bind 127.0.0.1:4533 --audio-secs 40
+adb reverse tcp:4533 tcp:4533
+adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+adb shell pm grant top.pingfury.sleeve android.permission.POST_NOTIFICATIONS
+adb shell am start -n top.pingfury.sleeve/top.pingfury.sleeve.MainActivity
+```
+
+The connection to the fixture was the one saved by the previous session's
+settings page (the app's data survived the reinstall: same app id, same
+signing key), so the app came up already connected. On the device the flow was:
+
+- tap `Hollow Chapel` in 最近添加 → the album page (8 tracks, `0:40` each)
+- tap `播放`
+
+Each snapshot below is `adb shell dumpsys media_session` (Sleeve's session
+block) + `adb shell dumpsys audio` (the app's `AudioPlaybackConfiguration`) +
+the fixture's own request log, taken from the device with adb.
+
+## 1. Playing, before anything is taken away
+
+```
+### 09:55:24 before-home
+-- session: state=PlaybackState {state=PLAYING(3), position=16816, buffered position=40000, speed=1.0, updated=2080553588, actions=7340027, custom actions=[], active item id=1, error=null}
+-- meta:    metadata: size=10, description=disintegration IX, Björk, Hollow Chapel
+-- active:  active=true
+-- audio:   AudioPlaybackConfiguration piid:471 deviceId:3 type=android.media.AudioTrack u/pid:10304/2752 state:started attr:AudioAttributes: usage=USAGE_MEDIA co
+-- service: 3 records, fg=1
+-- streams: 4 total, last: GET /rest/stream.view -> 200, 1764044 bytes
+```
+
+`fg=1`: the service is in the foreground (`isForeground=true` in
+`dumpsys activity services`), which is what keeps Android from stopping it.
+
+## 2. Home pressed — playback goes on and crosses the end of the track
+
+```
+adb shell input keyevent 3
+
+### 09:55:36 after-home-2s
+-- session: state=PlaybackState {state=PLAYING(3), position=28901, buffered position=40000, speed=1.0, updated=2080565661, actions=7340027, custom actions=[], active item id=1, error=null}
+-- meta:    metadata: size=10, description=disintegration IX, Björk, Hollow Chapel
+-- audio:   AudioPlaybackConfiguration piid:471 ... state:started
+-- service: 3 records, fg=1
+
+### 09:56:27 after-home-52s
+-- session: state=PlaybackState {state=PLAYING(3), position=35, buffered position=40000, speed=1.0, updated=2080616797, actions=7340027, custom actions=[], active item id=3, error=null}
+-- meta:    metadata: size=10, description=Near Light IX, Björk, Hollow Chapel
+-- audio:   AudioPlaybackConfiguration piid:471 ... state:started
+-- service: 3 records, fg=1
+-- streams: 5 total, last: GET /rest/stream.view -> 200, 1764044 bytes
+
+      topResumedActivity=ActivityRecord{aedbaa6 u0 com.miui.home/.launcher.Launcher t2}
+  ResumedActivity: ActivityRecord{aedbaa6 u0 com.miui.home/.launcher.Launcher t2}
+```
+
+The launcher is the resumed activity (Sleeve is in the background), the item
+went 1 → 3 (two tracks past their 40 s ends), and the fixture was asked for a
+new stream. The next track was chosen by the host — the app's screen was in
+the background the whole time.
+
+## 3. Screen off — playback goes on
+
+```
+adb shell input keyevent 26
+adb shell dumpsys power | grep mWakefulness
+  mWakefulness=Asleep
+
+### 09:56:48 screen-off-2s
+-- session: state=PlaybackState {state=PLAYING(3), position=22902, ... active item id=3, error=null}
+-- meta:    metadata: size=10, description=Near Light IX, Björk, Hollow Chapel
+-- audio:   AudioPlaybackConfiguration piid:471 ... state:started
+-- service: 3 records, fg=1
+
+### 09:57:38 screen-off-52s
+-- session: state=PlaybackState {state=PLAYING(3), position=33101, ... active item id=4, error=null}
+-- meta:    metadata: size=10, description=Svefn-g-englar IX, Björk, Hollow Chapel
+-- audio:   AudioPlaybackConfiguration piid:471 ... state:started
+-- streams: 7 total, last: GET /rest/stream.view -> 200, 1764044 bytes
+
+  mWakefulness=Asleep
+```
+
+## 4. Media keys — pause, play, next, previous
+
+```
+adb shell cmd media_session dispatch pause
+### 09:58:06 dispatch-pause
+-- session: state=PlaybackState {state=PAUSED(2), position=18686, ..., active item id=5, error=null}
+-- audio:   AudioPlaybackConfiguration piid:471 ... state:paused
+
+adb shell cmd media_session dispatch play
+### 09:58:08 dispatch-play
+-- session: state=PlaybackState {state=PLAYING(3), position=18691, ..., active item id=5, error=null}
+-- audio:   AudioPlaybackConfiguration piid:471 ... state:started
+
+adb shell input keyevent 87          # KEYCODE_MEDIA_NEXT
+### 09:58:12 keyevent-next
+-- session: state=PlaybackState {state=PLAYING(3), position=2974, ..., active item id=6, error=null}
+-- meta:    metadata: size=10, description=Sunson IX, Björk, Hollow Chapel
+-- streams: 9 total
+
+adb shell input keyevent 88          # KEYCODE_MEDIA_PREVIOUS
+### 09:58:16 keyevent-previous
+-- session: state=PlaybackState {state=PLAYING(3), position=0, buffered position=23700, ... active item id=6, error=null}
+-- audio:   AudioPlaybackConfiguration piid:487 ... state:started
+```
+
+`dumpsys audio` also shows the decoder's own identity changing across skips
+(`piid:471` → `479` → `487`): ExoPlayer is building a new `AudioTrack` per
+track, as it should.
+
+## 5. Back in the app: the screen shows where the host went
+
+After the media keys moved playback while the app was in the background,
+bringing the app back (`adb shell am start … .MainActivity`, "its current task
+has been brought to the front") shows the album page with `Sunson IX` marked
+as the current row — see `m0b-host-after-background.png`. The reducer
+followed the host to the track the host is on.
+
+## 6. The notification, and the end of the album
+
+`m0b-host-notification.png`: the shade's media card with the sleeve, the
+title (`The Rip IX`), the artist (`Björk`), previous and pause buttons and the
+progress bar `00:06 / 00:40`.
+
+```
+NotificationRecord(0x02df66fe: pkg=top.pingfury.sleeve ... id=1001
+  importance=2 ... flags=0x68 category=transport groupKey=media3_group_key
+  actions=2 vis=PUBLIC)
+```
+
+When the album's last track ended with repeat off, the service stopped on its
+own — the reducer's rule for the end of a queue:
+
+```
+-- session: state=PlaybackState {state=STOPPED(1), position=40004, buffered
+   position=40000, speed=0.0, ... active item id=7, error=null}
+-- meta:    metadata: size=10, description=The Rip IX, Björk, Hollow Chapel
+-- audio:   AudioPlaybackConfiguration ... state:stopped
+```
+
+## Fixture's request log for the whole run
+
+```
+GET /rest/ping.view -> 200, 116 bytes
+GET /rest/search3.view -> 200, 64328 bytes
+GET /rest/getAlbumList2.view -> 200, ...
+GET /rest/getCoverArt.view -> 200, 410018 bytes
+GET /rest/stream.view -> 200, 1764044 bytes      (× 13 over the run)
+```
+
+Each stream request carried the player's own `Range` header (the fixture
+answers 206 with a `Content-Range`); the credential in the URL is the
+fixture's own, and no request line is ever printed with its query.

@@ -4,3 +4,15 @@ target/
 *.aab
 *.nshpkg
 .DS_Store
+
+# apps/android: what scripts/android-app.sh and Gradle put there
+apps/android/.cache/
+apps/android/.gradle/
+apps/android/.kotlin/
+apps/android/build/
+apps/android/local.properties
+apps/android/app/build/
+# nsh's own Java runtime (scripts/nsh-runtime.sh) and what nsh builds into it
+apps/android/app/libs/
+apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/assets/nsh/

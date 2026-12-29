@@ -17,92 +17,136 @@
 （nsh 全 Rust UI）、`theme.json` 的明暗 token、四个底部导航、用 mock 数据的「听」首页与
 10,000 条曲目的虚拟化列表；在真机上装起来并截了图。
 
-### M1 — Sonust 接入、曲库与真实播放（本轮）
-
-已实现并**在真机上实测到出声**：
+### M1 — Sonust 接入、曲库与真实播放（已完成）
 
 | 项 | 位置 | 状态 |
 |---|---|---|
 | OpenSubsonic 客户端（ping / getAlbumList2 / search3 / getAlbum / getSong / getCoverArt / stream） | `crates/sleeve-sonust` | 完成，`f=json`，API Key 优先、`t`/`s` 兼容，HTTP 200 + `status:"failed"` 也算错误，类型化 `SonustError`，`Target` 的 Debug 与错误信息都不带 URL / 凭据 |
 | 连接配置与凭据 | `crates/sleeve-store` | 完成：`data_dir()/sleeve/connection.json`，0600。**不是** Android Keystore / EncryptedSharedPreferences |
 | 设置页（地址 / 用户名 / API Key / 密码，测试连接、保存并连接） | `crates/sleeve-ui` | 完成，真机实测「连接正常」 |
-| 曲库、专辑页、搜索、迷你播放器、正在播放页、队列页 | `crates/sleeve-ui` | 完成；曲库与专辑页真机实测，搜索与正在播放页只做了代码与单元测试 |
-| 真实播放 | `player.rs` + nsh `audio_player` | 完成：Android 上是 `android.media.MediaPlayer`，进度来自解码器事件；真机 `dumpsys audio` → `state:started` |
-| 队列规则唯一来源 | `sleeve-core` | 保持：上一首 / 下一首 / 随机 / 循环 / 两端 / 不可播放跳过都在 reducer 里 |
-| 系统媒体会话 | `media.rs` + nsh `media_session` | 注册成功，真机 `dumpsys media_session` → `state=PLAYING` + metadata |
+| 曲库、专辑页、搜索、迷你播放器、正在播放页、队列页 | `crates/sleeve-ui` | 完成；曲库、专辑页、点歌真机实测，搜索与正在播放页只做了代码与单元测试 |
 | 本地 fixture 服务器（真 HTTP、生成 WAV/PNG、认证怪癖） | `crates/sleeve-fixture` | 完成，真机经 `adb reverse` 访问 |
+| 明文 HTTP 通路 | `api.rs` + `sleeve-sonust::http` | 完成：`http://` 走自己的 HTTP/1.1 客户端（`std::net`，不受 Android 明文策略与 Java 栈约束），`https://` 走 nsh 的 `fetch` |
 
-本轮**没有**验证的（不要当作已完成）：正在播放页的进度截图、后台 / 息屏继续播放、
-锁屏与通知栏的播放控制、搜索页与封面在 UI 上的渲染。证据与原因见
-[`docs/evidence/README.md`](evidence/README.md)。
+M1 轮的行内播放（nsh 自己的 `audio_player`，Android 上是 `android.media.MediaPlayer`）在真机上
+测到了出声（`dumpsys audio` → `MediaPlayer state:started`），它是 **M0B 之前的临时形态**：
+没有前台服务，退到后台是否继续播放当时没有验证。M0B 之后播放走 Android 宿主里的 Media3，
+`audio_player` 只在 `nsh package` 那条构建路径上还是默认（见 §2.1）。
 
-### M0B — 真正的后台播放（阻塞，见 §6）
+### M0B — 真正的后台播放（本轮完成）
 
-- 目标：Media3（ExoPlayer）播放服务 + `MediaSession`，后台播放、通知、锁屏 / 耳机控制，
-  音频焦点与来电中断。
-- 现状：nsh 0.11.1 的 Android 运行时是预编译的 Kotlin/Java + `libnsh.so`，**没有** Service
-  组件、**没有** Media3，音频只有 `android.media.MediaPlayer`（`audio_player`），媒体会话
-  只有 `MediaSession` + `MediaStyle` 通知（`media_session`）。所以「进程活着就能继续放」
-  是目前唯一可能的后台形态，被杀就停。
-- 结论：本条待在 nsh 侧解决（前台服务 / 原生模块）或在 nsh 之外写一个薄的 Android 宿主
-  （`nsh.aar` 的 `NshView` + Media3）。后一条会把「nsh 全 Rust 工程」变成「Android 宿主 +
-  nsh」的混合工程，需要产品决策后再动手，见 §6 风险表。
+**架构：薄的 Android 宿主 + nsh 全 Rust UI + Media3。** 详情见 §2.1。
+
+| 项 | 位置 | 状态 |
+|---|---|---|
+| Android 宿主工程（`MainActivity`、`PlaybackService`、`PlayerBridge`、`nsh` 运行时胶水 `SleeveHost`） | `apps/android/` | 完成；Gradle + AGP 8.13.2 + JDK 17 字节码，应用 id 仍是 `top.pingfury.sleeve` |
+| 播放器 | `apps/android/…/SleevePlayer.java` | Media3 1.8.0 `ExoPlayer`：`AudioAttributes(USAGE_MEDIA/CONTENT_TYPE_MUSIC)` + 音频焦点（`handleAudioFocus`）、耳机拔出暂停（`setHandleAudioBecomingNoisy`）、`setWakeMode(WAKE_MODE_NETWORK)` |
+| 后台播放与前台服务 | `…/PlaybackService.java` | `MediaSessionService`：`foregroundServiceType="mediaPlayback"`，Media3 自己起停前台、发 MediaStyle 通知、收媒体键 |
+| 通知 / 锁屏卡片 | Media3 `DefaultMediaNotificationProvider` + `DataSourceBitmapLoader` | 封面、标题、歌手、上一首 / 播放暂停、进度条；真机截图见 `docs/evidence/m0b-host-notification.png` |
+| 队列规则的唯一来源 | `crates/sleeve-core` | 仍然是 reducer：宿主只收到 reducer 排好的播放顺序、cursor 与 loop 模式（`player.sync` 的 plan），不自己决定下一首是谁；宿主自己做的只有在 reducer 标记为不可播放的行上报错时跳过（`onPlayerError`） |
+| 应用 ↔ 宿主的桥 | `crates/sleeve-ui/src/host.rs` + `PlayerBridge.java` | nsh 的 host channel（`player.hello` / `player.sync` / `player.state`），协议版本 `v=1`，JSON |
+| 状态对齐 | `Queue::restore` / `Queue::follow`（`sleeve-core`） | 宿主在后台被媒体键或曲末推进后回报 cursor，reducer 跟到那里（不重新决策、不回发 plan）；App 被杀重开时用宿主 `player.hello` 的快照恢复队列与进度 |
+| 明文 HTTP | `apps/android/app/src/main/AndroidManifest.xml` 的 `usesCleartextTraffic="true"` | 宿主清单放行明文；`http://` 的接口与流都可放行，`https://` 照常 |
+| 构建 | `scripts/android-app.sh` + `scripts/nsh-runtime.sh` | `nsh package` 出 `libnsh.so`，Gradle 出宿主 APK |
+
+**真机已验证**（PCW + 真机，证据在 [`docs/evidence/`](evidence/README.md)）：
+点歌出声 → 按 Home 退后台继续播放并越过曲末换曲 → 息屏 52 秒仍在播放并换曲 →
+`dumpsys media_session` `state=PLAYING(3)` 带 `metadata`、`dumpsys audio` 里
+`AudioTrack state:started`、`PlaybackService` `isForeground=true` → `cmd media_session dispatch
+pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系统状态与曲目 →
+回到 App 后界面显示宿主所在的曲目 → 专辑放完且循环关闭时自动停止。
+
+**本轮没有验证**（不要当作已完成）：锁屏（keyguard）上的控制卡片截图（截的是下拉通知栏的
+媒体卡片）、从通知栏按钮直接点按、耳机拔出暂停、来电 / 导航打断的 ducking 与恢复、
+蓝牙耳机媒体键、进程被杀后重开 App 的队列恢复（`Queue::restore` 只有单元测试）、
+`nsh package` 那条路径在 M0B 代码之后的表现。
 
 ### M2 — 完整播放体验
 
 - 歌词（逐行、翻译）、播放队列编辑、下载与离线、音质 / 输出设置（在设置页，不在主界面）。
-- 通知与锁屏完善，播放中断恢复。
+- 通知与锁屏完善（自定义按钮与点击行为），被来电 / 导航打断后的恢复策略。
 - 凭据从「私有目录 0600」升级到 Android Keystore（或 nsh 提供的等价安全存储）。
+- 把 `nsh package` 那条路径收敛或明确标注为开发用（见 §2.1）。
 
 ### M3 — 打磨
 
 - 转场、手势（迷你播放器上滑打开正在播放）、大屏与折叠屏布局、无障碍。
 - 启动时间与滚动性能的量化，参照 nsh 的性能文档。
+- 应用图标与启动图。
 
 ### M4 — 发布
 
-- 版本与更新通道、签名（release keystore 不入库）、`nsh package --target android` 产物分发。
-- 崩溃上报（符号从 `.nsh/rust/android-release/symbols/` 收集），隐私说明、应用图标与启动图。
+- 版本与更新通道、签名（release keystore 不入库）、产物分发。
+- 崩溃上报（符号从 `.nsh/rust-describe/android-rust-release/symbols/` 收集），隐私说明。
 
 ## 2. 架构边界
 
 | 位置 | 职责 | 约束 |
 |---|---|---|
-| `crates/sleeve-core` | 领域模型（Track / Album / Artist）、播放队列 reducer、mock 曲库 | 纯 Rust，**不依赖 nsh**，不做 I/O，不做 UI |
+| `crates/sleeve-core` | 领域模型（Track / Album / Artist）、播放队列 reducer（含 `restore` / `follow`）、mock 曲库 | 纯 Rust，**不依赖 nsh**，不做 I/O，不做 UI |
 | `crates/sleeve-sonust` | OpenSubsonic 协议：URL、认证、解析、类型化错误；自带一个 `std::net` 的 HTTP/1.1 客户端 | 纯 Rust，**不依赖 nsh**；错误与 Debug 输出不含 URL / 凭据 |
 | `crates/sleeve-store` | 连接配置与凭据（app 私有目录，0600） | 纯 Rust，**不依赖 nsh** |
 | `crates/sleeve-fixture` | 测试与真机验证用的 Sonust 替身（真 HTTP、生成 WAV/PNG、认证怪癖） | 只给测试与验证用；日志不带 query |
-| `crates/sleeve-ui` | 主题 token 词汇、图标、组件、页面、应用状态、播放器与媒体会话 | 依赖 nsh；不写业务规则（队列规则在 core），不写裸色值 |
-| `theme.json` + `nsh.json` | 设计 token 与应用清单 | token 值只在 `theme.json` 一处 |
+| `crates/sleeve-ui` | 主题 token 词汇、图标、组件、页面、应用状态；`host.rs` 是到 Android 宿主的桥 | 依赖 nsh；不写业务规则（队列规则在 core），不写裸色值 |
+| `apps/android/` | Android 宿主：`MainActivity`（挂 `NshView` 跑 Rust root）、`PlaybackService`（Media3 + 媒体会话 + 通知）、`SleevePlayer`、`PlayerBridge` | **没有 UI**（界面全是 nsh 的）；不决定队列规则；不写凭据、不打印 URL |
+| `theme.json` + `nsh.json` | 设计 token、应用清单与 `capabilities` | token 值只在 `theme.json` 一处；`capabilities.host` 只放行 `player.hello` / `player.sync` |
 
 已确立、后续不得破坏的边界：
 
 1. **业务与 UI 分离**：`sleeve-core` / `sleeve-sonust` / `sleeve-store` 都不依赖 nsh，
    `cargo test` 可以完全脱离手机跑。
 2. **主题 token 独立于业务**：组件与页面不写 `#RRGGBB`，只写 `theme.rs` 里的词（`hair`、`faint`、`s1`…）。
-3. **队列规则唯一来源**：`sleeve-core` 的 reducer 决定放什么、下一首是谁；UI 只执行它的决定，
-   播放器只报告「我放到哪了」。
+3. **队列规则唯一来源**：`sleeve-core` 的 reducer 决定放什么、下一首是谁、队列两端怎么办；
+   界面只执行它的决定。Android 宿主拿到的是 reducer 排好的播放计划（播放顺序、cursor、
+   loop 模式、每首的流地址与封面地址），它只在「这一行被 reducer 标为不可播放、服务器也
+   确实放不了」时按 reducer 的标记跳过，其余一律照计划执行；宿主在后台推进了 cursor 之后
+   是**回报**给 reducer，由 `Queue::follow` 把 cursor 跟过去，不重新决策。
 4. **不做第二个设计版本**：原型只读，本仓库不复制、不生成 v2。
 5. **主界面不显示技术信息**：没有协议错误码、服务器地址、码率、缓冲秒数。
-6. **凭据不进日志、不进仓库**：fixture 的日志按行只打方法和 endpoint，不打 query。
+6. **凭据不进日志、不进仓库**：fixture 的日志按行只打方法和 endpoint，不打 query；
+   `sleeve-sonust` 的 URL 只交给播放器与 HTTP 客户端，不进日志。
+7. **不引入 TSX / JS**：`apps/android` 的宿主是 Java，界面是 Rust，运行时不加载 TSX。
+
+### 2.1 两条构建与播放路径
+
+| 路径 | 命令 | 播放器 | 用途 |
+|---|---|---|---|
+| **Android 宿主（默认、真机用这条）** | `scripts/android-app.sh` → `apps/android/app/build/outputs/apk/debug/app-debug.apk` | Media3 `ExoPlayer`，在 `MediaSessionService` 里，前台服务 + 通知 + 后台 | 真机与发布 |
+| 纯 nsh 运行时 | `nsh package --target android --abi arm64-v8a --run` | nsh 的 `audio_player`（`android.media.MediaPlayer`）+ nsh 的 `media_session` | 开发时快速迭代 UI（不必过 Gradle），以及 nsh 自己的验证 |
+
+两条路径共用同一份 `crates/sleeve-ui`、同一个应用 id 与同一套界面。应用启动时用
+`player.hello` 问宿主在不在：宿主回答就用 Media3（`state.rs` 的 `has_host()`），
+没人回答就退回 nsh 自己的 `audio_player`。所以 `nsh package` 出来的 APK 仍然能连通、浏览、
+出声，只是没有后台服务。
+
+`apps/android` 所需的两个构建产物**不入库**，由脚本现做：`libnsh.so`（`nsh package` 打出后
+从 APK 里取）、nsh 的 Java 运行时 jar（`scripts/nsh-runtime.sh` 从 nsh v0.11.1 的官方
+`nsh-embed-android.zip` 里取 `nsh.aar` 的 `classes.jar`，校验 sha256）。`.gitignore` 已覆盖
+`apps/android/{.cache,.gradle,build,app/build,app/libs,app/src/main/jniLibs,app/src/main/assets/nsh}`。
 
 ## 3. 环境
 
 | 项 | 值 |
 |---|---|
 | nsh CLI | **0.11.1**（本机与构建机固定同一版本，`nsh --version` → `nsh 0.11.1 (9b9260c)`） |
-| nsh crates | `nsh-core 0.11.1`、`nsh-base 0.11.1` |
+| nsh crates | `nsh-core 0.11.1`、`nsh-base 0.11.1`（`nsh-platform-android 0.11.1` 由 `nsh package` 生成） |
 | Rust | 构建机 1.99.1（nsh 要求 ≥ 1.97），edition 2024 |
-| Android | SDK `platforms;android-36` + build-tools 36 + platform-tools；`ANDROID_HOME` 指向 SDK |
-| JDK | temurin-21（`ANDROID_HOME`/`JAVA_HOME` 在 `PATH` 里即可，`nsh package` 不经 Gradle） |
-| 设备 | `adb devices` 可见；`nsh run` / `nsh package --run` 用第一台，或在 `ANDROID_SERIAL` 指定 |
+| Android SDK | `platforms;android-36` + build-tools 36 + platform-tools；`ANDROID_HOME` 指向 SDK |
+| JDK | temurin-21（`JAVA_HOME` 进 `PATH`） |
+| Gradle | 8.14.6（`mise` 装；AGP 8.13.2、`compileSdk 36`、`minSdk 26`、`targetSdk 36`、Java 17 字节码） |
+| Media3 | `media3-exoplayer` / `media3-session` **1.8.0**，`androidx.annotation 1.9.1` |
+| 设备 | `adb devices` 可见；两条构建路径都用第一台，或 `ANDROID_SERIAL` 指定 |
 
 ```sh
 NSH_VERSION=v0.11.1 curl -fsSL https://nsh.dev/install.sh | sh
 export ANDROID_HOME="$HOME/Android/Sdk"
 export JAVA_HOME="$HOME/.local/share/mise/installs/java/temurin-21"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
-nsh package --target android --abi arm64-v8a --run
+
+cargo test --workspace                     # 不含 Android 的部分
+scripts/android-app.sh                     # Rust UI → libnsh.so，再 Gradle 出宿主 APK
+scripts/android-app.sh --install           # 顺便装到真机并启动
+nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发用）
 ```
 
 ## 4. nsh 0.11.1 的实测事实
@@ -122,7 +166,7 @@ nsh package --target android --abi arm64-v8a --run
   （系统的 TLS、代理、证书库）。
 - **图片加载不走平台栈**：Android 上 nsh 的图片加载器用 ureq + `RootCerts::PlatformVerifier`，
   明文封面图不受明文策略影响（只有 macOS 装了 NSURLSession 的 transport）。
-- **播放器的 HTTP 也是 Java 栈**：`audio_player` → `android.media.MediaPlayer` →
+- **nsh 的 `audio_player` 的 HTTP 也是 Java 栈**：`android.media.MediaPlayer` →
   `MediaHTTPService` → `HttpURLConnection`；明文流被拦时 `logcat` 是
   `NuCachedSource2: source returned error -1`，`dumpsys audio` 里那个 `MediaPlayer` 停在
   `state:idle`。要放明文流必须 `nsh.json` 的 `android.usesCleartextTraffic`。
@@ -130,43 +174,65 @@ nsh package --target android --abi arm64-v8a --run
   给它 `android:usesCleartextTraffic="true"`；「只放行 127.0.0.1」的那张 network security
   config 只用于 TSX 的开发宿主（`nsh run` 的 dev host / `nsh test`），Rust 应用自己的 APK
   拿不到，也没有按 build type 区分清单的机制。
-- **`nsh.json` 的其它 Android 键**：`android.permissions`、`android.queries`、
-  `android.application`（往 `<application>` 里加 service / receiver 等元素，是元素不是属性）、
-  `android.manifestPlaceholders`、`targetSdk`、`minSdk`、`allowBackup`、`launchScreen`。
-- **`nsh run` 不监视 `nsh.json`**：改了它要重新起 `nsh run`，或者直接 `nsh package --run`。
+- **`AndroidConfig` 的全部键**（CLI 二进制里的字段表）：`targetSdk`、`minSdk`、
+  `screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`extractNativeLibs`、`libraries`、
+  `manifestPlaceholders`、`permissions`、`queries`、`launchScreen`。**没有**往 `<application>`
+  加 `<service>` / `<receiver>` 的键——这是 M0B 必须自建 Android 宿主的原因。
+- **`nsh.aar` / `NshView` 只跑 TSX**：官方文档写明「The AAR runs TSX only: a Rust app … ships
+  on Android as the APK `nsh package --target android` builds」。但它里面的 `NshView` 是同一个
+  运行时类，`public void runRustApp(String dir)` 会调 `Native.runRust(handle)` 挂载**当前加载的**
+  `libnsh.so` 里的 Rust root——所以「宿主用自己的 `libnsh.so` + nsh 的 Java 运行时」这条路是通的
+  （我们就是这么做的），只是官方没有为它发 API。
+- **`SleeveHost` 为什么要放进 `com.longbridge.nsh` 包**：`NshView.useStandaloneLimits()`、
+  `ownSystemBars()`、`setMediaSessionEnabled()`、`DevActivity.edgeToEdge/systemBars`、
+  `NshView.mounter()` 都是包内可见（运行时自己的 `AppActivity` 在用）。宿主需要它们，
+  所以在 `apps/android/…/com/longbridge/nsh/SleeveHost.java` 里用同包薄封装调用，其余一律用
+  公开 API（`NshView` 构造、`runRustApp`、`handle`、`send`、`destroy`、`handleBack`）。
+- **host channel 的 `capabilities.host` 必须有**：`Capabilities::host` 默认是空的——文档写明
+  「empty: none, also for apps without a declaration」。不声明 `capabilities` 时
+  `host_call("player.hello")` 会被拒（`HostError::Denied`）。而一旦声明，`Capabilities::all()`
+  的默认就**不再**生效，所以 `nsh.json` 里要一并写清网络与音频（见工作区根 `nsh.json`：
+  `network.hosts: ["*"]`、`audio`、`mediaSession`、`host: ["player.hello", "player.sync"]`）。
+  nsh 会把这串 `capabilities` 编成 Rust root 的 `capabilities_json(...)`（生成代码可见）。
 - **媒体会话**：`set_media_metadata` / `set_media_playback_state` /
-  `set_media_action_handler` 在 Android 上注册 `MediaSession` + `MediaStyle` 通知，
-  `dumpsys media_session` 能看到 `nsh top.pingfury.sleeve/nsh`、`active=true`、
-  `state=PLAYING(3)` 和 `metadata: … description=标题, 艺人, 专辑`。引擎没起来时
-  （`try_os()` 为 `None`，例如纯 `cargo test`）这些函数是空操作。
+  `set_media_action_handler` 在 Android 上注册 `MediaSession` + `MediaStyle` 通知，只支持
+  play / pause / stop，**没有**封面、没有上一首 / 下一首（`MediaSessionAction::ALL` 只有三个）。
+  宿主路径里这些 API 不再使用（`SleeveHost` 关掉了 nsh 的媒体会话，由 Media3 接管）。
 - **没有前台服务、没有 Media3**：运行时的 dex 里只有 `android.media.MediaPlayer` 与
   `AudioManager` 的音频焦点（`AUDIOFOCUS_GAIN` / `LOSS` / `LOSS_TRANSIENT` 都在
-  `Audio.java` 里处理），清单里没有 `<service>`，也没有 ExoPlayer。见 §6。
+  `Audio.java` 里处理），清单里没有 `<service>`，也没有 ExoPlayer；`nsh package` 出来的 APK
+  只有 `classes.dex` + `libnsh.so` + `assets/nsh/app.json`。
 - **主题**：`nsh.json` 的 `theme` 是 shadcn 风格的 `cssVars` 文件；自定义 token 用
   `theme().color("faint")` 取（`Option<AdaptiveColor>`）；`.bg()` / `.text_color()` 收的是
   `IntoReactive<AdaptiveColor>`；`.font_weight()` 是静态参数，换字重要 `.style_when`。
 - **列表**：`list(count, |at| row)`，行内容必须是绑定（单元格会被复用）；上万条的信号用
   `signal_with(.., SignalEquals::Never)`，否则每次写入都做 O(n) 比较。
+- **`nsh run` 不监视 `nsh.json`**：改了它要重新起 `nsh run`，或者直接 `nsh package --run`。
 
 ## 5. 验收与证据
 
-- 测试：`cargo test --workspace` —— `sleeve-core` 32、`sleeve-fixture` 20、
-  `sleeve-sonust` 32 + 9（对 fixture 的真 HTTP 集成测试）、`sleeve-store` 7、`sleeve-ui` 11，
-  共 111 项，全部通过；`cargo check --workspace --all-targets` 无警告；`cargo fmt --check` 干净。
-- 构建：`nsh check` 通过；`nsh package --target android --abi arm64-v8a --run` 打包、安装并启动。
-- 真机：`docs/evidence/README.md` 记录了这一轮的命令、fixture 日志、`dumpsys` 输出、
-  截图，以及**没有验证**的项目。
-- 仓库卫生：`git status` 干净；`.nsh/`、`target/`、APK 不入库；无密钥、token、私有路径。
+- 测试：`cargo test --workspace` —— `sleeve-core` 35、`sleeve-fixture` 20、
+  `sleeve-sonust` 32 + 9（对 fixture 的真 HTTP 集成测试）、`sleeve-store` 7、`sleeve-ui` 15，
+  共 118 项，全部通过；`cargo check --workspace --all-targets` 无警告；`cargo fmt --check` 干净。
+- 构建：`nsh check` 通过；`scripts/android-app.sh` 出 `app-debug.apk` 并装到真机；
+  `nsh package --target android --abi arm64-v8a --run` 仍可打包运行（另一条路径）。
+- 真机：`docs/evidence/README.md` 记录了每轮的命令、fixture 日志、`dumpsys` 输出、截图，
+  以及**没有验证**的项目。
+- 仓库卫生：`git status` 干净；`.nsh/`、`target/`、`apps/android` 的构建产物、APK 都不入库；
+  无密钥、token、私有路径。
 
 ## 6. 风险与待决
 
 | 风险 / 待决 | 现状 | 应对 |
 |---|---|---|
-| 后台播放（M0B） | nsh 0.11.1 没有前台服务与 Media3；`media_session` 只给 `MediaSession` + 通知，进程被杀就停；退到后台能否持续播放**未验证** | 先实测「退到后台 / 息屏」时 `MediaPlayer` 是否继续（`dumpsys audio` + `media_session`）；要长期驻留只有两条路：等 nsh 提供前台服务 / 原生模块，或在 nsh 之外写薄 Android 宿主（`nsh.aar` 的 `NshView` + Media3）。后者打破「纯 nsh 工程」，需产品决策 |
-| 明文 HTTP 的全局开关 | `nsh.json` 开了 `android.usesCleartextTraffic`：app 内所有 `http://` 都放行。原因是自建的 Sonust 常见形态就是局域网里的 `http://`，而 nsh 0.11.1 没有按构建区分清单的开关（§4） | 保留：`https://` 地址仍然走平台栈与系统信任库，明文只对用户在设置里亲手填的地址发生。若要去掉，删掉 `nsh.json` 里的这一个键即可，代价是明文流的 `stream` 请求会被系统拦下（连接与曲库仍可用，因为那条路是自己发的） |
-| 凭据存储 | 现在是 `data_dir()/sleeve/connection.json`，0600，不在 Keystore 里 | M2 换成 Android Keystore（`EncryptedSharedPreferences` / nsh 的等价物）；当前至少不进日志、不进仓库、不上界面 |
+| 宿主与 nsh 的耦合 | `apps/android` 通过 `SleeveHost`（同包）用了 nsh 运行时的包内 API，并依赖 `nsh.aar` 的 `classes.jar` 与 nsh 生成的 `libnsh.so` | 两者都钉在 nsh **0.11.1**；升级 nsh 时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh` 里的版本与 sha256，并重跑真机验证 |
+| 官方不支持「AAR 跑 Rust root」 | 文档写明 AAR 只跑 TSX；我们走的是同一个 `NshView.runRustApp` 的公开方法 | 若 nsh 以后阻止这条路，退路是：等 nsh 提供前台服务/原生模块，或把 Media3 播放放进一个原生模块，由 nsh 的 Android 后端调它；界面仍然是全 Rust |
+| 明文 HTTP 的全局开关 | 宿主清单 `usesCleartextTraffic="true"`，`nsh.json` 也开着：app 内所有 `http://` 都放行 | 保留（自建 Sonust 常见形态就是局域网 `http://`，用户明确要求）；`https://` 仍走系统栈与信任库。若要收紧：删掉这两个键，代价是明文流被系统拦下（连接与曲库仍可用，因为那条路是自己发的），并在设置页拒绝 `http://` |
+| 凭据存储 | `data_dir()/sleeve/connection.json`，0600，不在 Keystore 里；宿主侧的流地址里带凭据，只在内存与 MediaItem 里 | M2 换成 Android Keystore（宿主是 Java，`EncryptedSharedPreferences` 可直接用）；当前不进日志、不进仓库、不上界面 |
 | 「保存并连接」的任务所有权 | 已修（`app_task`），但这是一个容易再犯的坑 | 新增跨屏异步工作时一律走 `app_task`，不加裸 `spawn` |
-| 正在播放页 / 锁屏控制的验证 | 未验证（见 `evidence/README.md`） | 下一轮第一件事：真机上手动（或修正坐标后）打开正在播放页截两张进度图，并从通知栏按暂停 / 下一首 |
-| nsh 版本漂移 | CLI 与 crates 都固定在 0.11.1 | 升级时同时改 `Cargo.toml`、`nsh.json`、本文 §4 与 §3 |
+| 队列恢复 | `Queue::restore` + `player.hello` 快照有单元测试，**没有**真机走「杀进程后重开」 | M2 补一次真机验证（`adb shell am kill` 后重开看界面是否回到宿主所在曲目） |
+| 打断与耳机 | `handleAudioFocus`、`setHandleAudioBecomingNoisy` 都设了（Media3 内建），**没有**在真机上验证来电 / 耳机拔出 | M2 用 `adb shell` 的音频焦点工具或真机手动验证；不行就自己写 `AudioManager` 焦点回调 |
+| 两个 APK 同名 | 两条路径都用 `top.pingfury.sleeve`，互相覆盖安装（数据保留：同一个 debug 签名） | 开发时注意当前装的是哪一个（宿主有 `PlaybackService`，`nsh package` 的没有）；M2 决定是否改包名或只留一条 |
+| nsh 版本漂移 | CLI 与 crates 都固定在 0.11.1 | 升级时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`、本文 §4 与 §3 |
 | 中文字体与排版 | Android 系统字体与设计稿的 SF Pro / PingFang 不同 | 主题不写死字体，跟随系统；M3 再调字重与行高 |
-| fixture 的 Range | 现在读请求头里的 `Range`（播放器会发它），也保留测试用的 `?__range=` | 设备上没验证过拖动进度（seek），下一轮补 |
+| 应用图标 | 两条路径都没有自带 launcher 图标（宿主用系统默认） | M3 补 `mipmap` 图标与启动图 |
