@@ -43,10 +43,14 @@ docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 ## 当前状态（M2-A）
 
 M2-A（Keystore 凭据、跨进程恢复队列与进度、收藏、真实歌单、歌词层、scrobble、队列编辑）的
-代码与构建已完成，真机验证做了其中一部分：凭据加密与迁移、重启仍连接、`am force-stop` 后队列
-与位置恢复、歌词高亮与点击行 seek、scrobble、收藏、曲库「歌单」列表与歌单页本身。逐项
-通过 / 未验证见 [docs/evidence/README.md](docs/evidence/README.md)（原始输出在
-`docs/evidence/m2a-device-run.txt` 与 `docs/evidence/m2a2-hit-test-run.txt`）。
+代码与构建已完成，真机验证做了大部分：凭据加密与迁移、重启仍连接、`am force-stop` 后队列与
+位置恢复、歌词高亮与点击行 seek、scrobble、收藏与 `unstar`、曲库「歌单」列表与歌单页（打开 /
+播放 / 把正在播放加入 / 移出曲目 / 新建歌单）、队列页的删除与清空、列表在改动后就地重画。
+仍缺的：`am kill`、通知栏按钮直接点按、锁屏卡片、耳机拔出与音频焦点、scrobble 待发队列的
+离线重发（只有单元测试），以及 `新建歌单` 旁边的 ＋ 药丸在真机上点不动（输入框 + 键盘回车可以
+建）。逐项通过 / 未验证见 [docs/evidence/README.md](docs/evidence/README.md)（原始输出在
+`docs/evidence/m2a-device-run.txt`、`docs/evidence/m2a2-hit-test-run.txt` 与
+`docs/evidence/m2a3-device-run.txt`）。
 
 nsh 仍固定在 **0.11.1**：这一版在 Android 上会把「带 padding 的容器里的直接子按钮」的命中区偏开
 一个 padding 的距离，但升级解决不了它（crates.io 上没有更新的版本，nightly 的 Android 运行时

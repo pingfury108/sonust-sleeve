@@ -168,8 +168,8 @@ $ adb shell dumpsys audio | grep "MediaPlayer.*10304"
 `am force-stop` 后的队列与进度恢复、收藏、歌词层与点击行 seek、scrobble、曲库「歌单」组的真实
 列表与「新建歌单」入口，都在 PCW + 那台真机上实测过并留了证据；第二轮又补上了歌单页的打开与
 「播放」、专辑页「播放」药丸的命中复测。**没做的**在下面「M2-A 第二轮：做到哪、没做到哪」一节
-逐条列出，不要当成已完成。原始输出见 [`m2a-device-run.txt`](m2a-device-run.txt) 与
-[`m2a2-hit-test-run.txt`](m2a2-hit-test-run.txt)。
+逐条列出，不要当成已完成。原始输出见 [`m2a-device-run.txt`](m2a-device-run.txt)、
+[`m2a2-hit-test-run.txt`](m2a2-hit-test-run.txt) 与 [`m2a3-device-run.txt`](m2a3-device-run.txt)。
 
 ### M2-A 真机实测通过的
 
@@ -227,6 +227,42 @@ margin，或子元素的 margin）。
 第二轮据此把剩下 5 处同样的形状也改了（三个页头 `chevron` 返回按钮：专辑 / 歌单 / 设置；
 设置页「测试连接」那一行与「保存并连接」药丸；曲库页头的齿轮 `page_head`）。**这 5 处改完
 之后没有在真机上重新点过** —— PCW 在重建时失联了，见下一节。
+
+### M2-A 第三轮：PCW 重启后重连真机，补完验收（设备 serial `192.168.31.245:41765`）
+
+原始输出与命令见 [`m2a3-device-run.txt`](m2a3-device-run.txt)，截图是 `m2a3-*.png`。
+
+**这一轮真机通过的**：
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 第二轮改的 5 处命中 | 曲库齿轮→设置、`测试连接`→`✓ 连接正常`、`保存并连接`→回到曲库并重连、专辑 / 歌单 / 设置三个返回 chevron | `m2a3-settings-tested.png`、`m2a3-device-run.txt` §2 |
+| 列表行的收藏 / 加入队列 | 曲库「歌曲」行 ☆ → `star.view 200`、再点 → `unstar.view 200`、行内 ＋ → 队列多一首 | `m2a3-star-row.png`、§3 |
+| 队列页 | 打开、当前行、`接下来 N 首`、行内 ↑ / ×、`清空` → 宿主 `size=191`、`state=NONE(0)` | §4 |
+| 歌单 | 打开 → `getPlaylist`、`播放` → `PLAYING(3)`、`把正在播放加入` → `updatePlaylist` + `getPlaylist`、行内 × → `updatePlaylist`、`新建歌单` → `createPlaylist`（名字 + 当前曲进歌单） | `m2a3-playlist-add.png`、`m2a3-playlist-remove.png`、`m2a3-playlists.png` |
+| 歌单页**就地刷新** | 加曲后 1 → 2 首、删曲后 2 → 1 首，不离开页面也重画 | 同上两张 |
+| scrobble | 半首阈值后 fixture 打 `scrobble: tr-N at <秒> (submission=true)`，同一首一次 | §6 |
+| 无歌词的安静提示 | 正在播放页 `这首歌没有歌词` | `m2a3-now-playing.png` |
+| Keystore 回归 | vault 里只有两条 base64（connection / playback），`fixture-api-key` / `127.0.0.1` / `admin` 计数都是 0，`files/.../sleeve` 目录为空 | §1 |
+
+**真机暴露、这一轮修掉的 bug**（都在 `8fbb465` 起的提交里）：
+
+1. **`新建歌单` 做不出来**：nsh 的 `input().value(sig)` 是受控输入，文字只有经 `on_change`
+   才进信号；原来没接，`create` 读到空名字直接 return。接上 `on_change` 后可建（§5）。
+2. **队列页 / 歌单列表 / 歌单页不刷新**：这几处列表是建页时读一次快照，页面开着的时候改队列、
+   加删曲都不重画（加完曲页面还写 `3 首`，要退出去再进）。改成 nsh 的 `each` 区域按条目 key，
+   队列的按钮改成按曲目 id 问状态（不再用画行时那个位置号），计数文字改成绑定。
+3. **清空队列后页面空白、迷你播放器留一条空条**：`mini_visible` 现在要求队列里有当前曲。
+
+**这一轮仍然没验证的**（不要当已完成）：
+
+- `新建歌单` 旁边的 **＋ 药丸点不动**：点它画的中心 (977,637) 以及周围 5×4 网格都不建歌单、也不让
+  输入框聚焦，而同一个输入框按键盘回车能建（§5、§8）。已排除 padding 规则（那一行现在是 margin）
+  和输入框吃掉触摸（IME 没弹出来）。**已知限制**：目前用输入框 + 键盘回车建歌单。
+- 队列页在**改动后就地重画**没有在修完之后再看一次（歌单页看了）；队列容量与宿主 plan 看过了。
+- 清空后的空态文字（改成了不带 `flex_1` 的普通段落）没在真机上再看一眼。
+- `am kill`（服务活着）路径、通知栏按钮直接点按、锁屏卡片、耳机拔出 / 音频焦点丢失。
+- scrobble 待发队列的离线重发（仍只有单元测试）。
 
 ### M2-A 第二轮：做到哪、没做到哪
 

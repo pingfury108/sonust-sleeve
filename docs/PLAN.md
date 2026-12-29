@@ -63,7 +63,8 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 
 ### M2 — 完整播放体验
 
-**M2-A 代码完成，真机部分验证**（逐项结果见 [`docs/evidence/README.md`](evidence/README.md)）：
+**M2-A 代码完成，真机大部分验证，第三轮补上了歌单内的增删、`unstar`、行内收藏与队列编辑**
+（逐项结果见 [`docs/evidence/README.md`](evidence/README.md)）：
 
 - **安全凭据存储**：Android Keystore 的 AES-GCM 密钥加密连接的记录（`CredentialVault`），
   界面经 host channel 读写（`vault.load` / `vault.save` / `vault.clear`，`nsh.json` 的
@@ -83,6 +84,9 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
   失败进 `Outbox`（写在加密存储里），服务器再次可用时补报，最多 3 次后放弃。
 - **队列编辑**：`Queue::remove` / `clear` / `play_next` / `add` 全在 reducer 里，队列页可删除、
   清空、下一首播放、加入队列。
+- **列表在改动后就地重画**：队列页、曲库「歌单」、歌单页的列表是 nsh 的 `each` 区域，
+  按条目 key、绑定到状态；队列行的按钮按曲目 id 问状态，不用画行时的位置号。
+  （第三轮真机发现并修掉：见 `docs/evidence/README.md`「M2-A 第三轮」。）
 - **命中偏移已修**：见 §4 的「命中区与 padding」——排版层面解决，真机复测通过；nsh 仍固定
   0.11.1（为什么升不了也写在 §4）。
 - **新端点的真 HTTP 集成测试**：`sleeve-sonust/tests/against_fixture.rs` 覆盖 star / unstar /
@@ -94,9 +98,9 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 - 下载与离线、音质 / 输出设置（在设置页，不在主界面）；
 - 通知与锁屏完善（自定义按钮与点击行为），被来电 / 导航打断后的恢复策略；
 - 把 `nsh package` 那条路径收敛或明确标注为开发用（见 §2.1）；
-- M2-A 真机没走完的那几项（歌单内的增删、队列页的编辑、`unstar` 与重启后仍收藏、
-  scrobble 待发队列重发、`am kill`、通知栏按钮 / 锁屏 / 耳机拔出 / 音频焦点）——
-  逐条列在 `docs/evidence/README.md`「M2-A 第二轮：做到哪、没做到哪」。
+- M2-A 真机没走完的那几项（scrobble 待发队列重发、`am kill`、通知栏按钮 / 锁屏 /
+  耳机拔出 / 音频焦点），以及 `新建歌单` 旁边那个 ＋ 药丸在真机上点不动（输入框 + 键盘回车
+  可以建）——逐条列在 `docs/evidence/README.md`「M2-A 第三轮」。
 
 ### M3 — 打磨
 

@@ -1,0 +1,110 @@
+M2-A round 3 — device run on the MIX 4 (2106118C), PCW as the build machine
+==========================================================================
+
+Device:     192.168.31.245:41765 (LAN serial, adb paired again after the PCW reboot)
+PCW:        /data/rdev/sonust-sleeve, nsh 0.11.1 (9b9260c), rust 1.102, gradle 8.14.6 via mise
+Fixture:    ./target/release/sleeve-fixture --bind 127.0.0.1:4533   (SLEEVE_FIXTURE_LOG=1)
+            adb reverse tcp:4533 tcp:4533 ; credentials admin / fixture-api-key (test values only)
+APK:        scripts/android-app.sh  (a fresh build of fde2d1f first, then two rebuilds of the
+            fixes below; the last one is the code in this commit)
+
+Everything here was run on the phone with `adb shell input tap` at the coordinates named
+below; the screenshots in `docs/evidence/m2a3-*.png` are `adb shell screencap -p` of that
+same screen. No real Sonust account, no real credential and no lock-screen setting was touched.
+
+1. Keystore vault is still the only place the connection lives
+-------------------------------------------------------------
+$ adb shell run-as top.pingfury.sleeve ls -la files/nsh/top.pingfury.sleeve/sleeve
+  (empty: the old plaintext connection.json is gone)
+$ adb shell run-as top.pingfury.sleeve cat shared_prefs/sleeve_vault.xml | (base64 shortened)
+  vault file bytes: 2108
+  <map>
+      <string name="connection">[base64 160 chars, starts iUVo/R5F…]</string>
+      <string name="playback">[base64 1800 chars, starts FnkeZsSp…]</string>
+  </map>
+  plaintext counts in the vault file:  fixture-api-key: 0   127.0.0.1: 0   admin: 0
+
+2. The five hit fixes from round 2 — all answer
+-----------------------------------------------
+* 曲库 head gear (980, 197)        -> settings page (m2a3-settings.png)
+* 测试连接 (168, 1305)             -> "✓ 连接正常" (m2a3-settings-tested.png)
+* 保存并连接 (540, 1478)           -> back on 曲库, connected; fixture:
+      GET /rest/ping.view -> 200 ; GET /rest/search3.view -> 200 ; GET /rest/getAlbumList2.view
+      GET /rest/getPlaylists.view -> 200 ; GET /rest/getStarred2.view -> 200
+* 专辑 / 歌单 / 设置 head chevron  -> each returned to where it came from
+
+3. Rows: star, unstar, add to queue
+-----------------------------------
+* 曲库「歌曲」 first row ☆ (882, 627)  -> fixture `GET /rest/star.view -> 200`
+  and the star fills amber in place (m2a3-star-row.png)
+* the same star again                 -> fixture `GET /rest/unstar.view -> 200`
+* the row's ＋ (1010, 800)            -> queue grew by one, seen on the queue page below
+
+4. Queue page
+-------------
+* opened from the now playing page's queue button (995, 165):
+  "正在播放 · 队列里 192 首", the current row amber, 接下来 191 首 with ↑ and × per row
+* × on the first upcoming row (1010, 699) -> the host's own queue went 192 -> 191:
+      $ adb shell dumpsys media_session | grep queueTitle
+      queueTitle=null, size=191        (and active item id / metadata moved on)
+  On the round-2 build the page kept showing the old list, so this is also the bug the
+  round-3 code fixes: the rows are now an nsh `each` region keyed by the track. See §7.
+* 清空 (1001, 279) -> host plan emptied:
+      state=PlaybackState {state=NONE(0), position=0, …, active item id=0}
+      metadata: size=2, description=null, null, null
+
+5. Playlists
+------------
+* 曲库 → 歌单: the fixture's two seed playlists, 夜里的歌 3 首 / 跑起来 4 首
+* opened 夜里的歌 -> GET /rest/getPlaylist.view -> 200
+* 播放 (342, 1035) -> PLAYING(3) and metadata of the playlist's first track
+* 把正在播放加入 (671, 1035) ->
+      GET /rest/updatePlaylist.view -> 200, 116 bytes
+      GET /rest/getPlaylist.view -> 200, 1465 bytes
+  and with the round-3 code the page redraws in place: 3 首 -> 2 首 -> 1 首 as tracks are
+  added and taken out (m2a3-playlist-add.png, m2a3-playlist-remove.png)
+* row × (1010, 1305) -> GET /rest/updatePlaylist.view -> 200 (a removal: `remove=` index)
+* 新建歌单: typed `m2test` into the field, then the keyboard's enter key ->
+      GET /rest/createPlaylist.view -> 200
+  the list redrew with `m2test · 1 首` (the track playing went in with it) — m2a3-playlists.png
+
+6. Scrobbles, lyrics, star state from the server
+------------------------------------------------
+fixture log during this run (one line per play, no repeats for the same listen):
+      scrobble: tr-162 at 1798543554 (submission=true)
+      scrobble: tr-4   at 1798560310 (submission=true)
+      scrobble: tr-12  at 1798560549 (submission=true)
+      GET /rest/scrobble.view -> 200, 116 bytes
+The now playing page for a track the fixture has no lyrics for shows the quiet line
+"这首歌没有歌词" (m2a3-now-playing.png); getLyricsBySongId is requested per track:
+      GET /rest/getLyricsBySongId.view -> 200, 405 bytes
+
+7. Bugs this round found on the phone, and the fixes (all in this commit)
+-------------------------------------------------------------------------
+a) 新建歌单 could not be made at all. `input().value(name)` is a *controlled* nsh input:
+   the text only reaches the signal through `on_change`, which was not wired, so `create`
+   read an empty name and returned. Fixed: `on_change(fill)`. Verified by the create above.
+b) The queue page, the playlists list and the playlist page were built from a snapshot read
+   once, so an edit made while the page was open did not redraw (the add above fetched a new
+   playlist and the page still said 3 首 until it was left and reopened). Fixed: those lists
+   are nsh `each` regions keyed by the item (`{index}:{track id}`), the queue's buttons ask
+   the state by track id rather than the number a row was drawn with, and the texts that
+   count things are bound. Verified: the playlist page redraws in place (3 -> 2 -> 1).
+c) A cleared queue left a blank page and an empty mini player bar. Fixed: `mini_visible`
+   now needs a track, and the queue page has an empty branch.
+
+8. Still open after this round (do not read as done)
+----------------------------------------------------
+* The ＋ pill beside 新建歌单 does not take a tap on the device: tapping its drawn centre
+  (977, 637) and a 5x4 grid around it (915–1075 x 575–735) neither creates anything nor
+  focuses the field, while the keyboard's enter key in the same field does create
+  (createPlaylist.view above). It is not the padding rule (the row carries margins now) and
+  not the field swallowing the touch (the IME never came up). Left as a known limitation:
+  新建歌单 today is the field + the keyboard's enter key.
+* The queue page's redraw after an edit (b) is verified for the playlist page; on the queue
+  page the size and the host plan were verified, the in-place redraw was not re-checked
+  after the fix.
+* `am kill` (service alive) recovery, a direct tap on the notification's buttons, the lock
+  screen card, headphone unplug (Audio Becoming Noisy) and audio-focus loss are still
+  unverified — the same list as round 2.
+* The scrobble outbox's offline resend is still unit-tested only.

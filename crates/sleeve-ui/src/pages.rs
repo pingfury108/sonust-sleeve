@@ -2402,7 +2402,26 @@ pub fn queue(state: AppState) -> impl IntoElement {
                 let state = state.clone();
                 move || state.queue_snapshot().len() == 0
             },
-            move || empty_state("队列是空的", "在曲库、搜索或歌单里点一首，就会放进来。"),
+            // A plain padded line rather than the centred `empty_state`: the
+            // page is a column whose only other child is a scrolling list, and
+            // a `flex_1` branch there drew nothing on the device.
+            move || {
+                view()
+                    .px_4()
+                    .pt_6()
+                    .child(
+                        text("队列是空的")
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || sleeve().text),
+                    )
+                    .child(
+                        text("在曲库、搜索或歌单里点一首，就会放进来。")
+                            .mt_1p5()
+                            .text_size(px(13.0))
+                            .text_color(move || sleeve().muted),
+                    )
+            },
         ))
         .child(when(
             {
