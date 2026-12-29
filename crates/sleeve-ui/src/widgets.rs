@@ -324,6 +324,49 @@ pub fn track_row(
         )
 }
 
+/// A row's quiet action: a 36 pt press target holding one icon, which can
+/// change as the row does (an empty star that fills in).
+pub fn row_action(
+    glyph: impl Fn() -> Icon + 'static,
+    color: impl Fn() -> AdaptiveColor + 'static,
+    press: impl Fn() + 'static,
+) -> View {
+    icon_target(
+        svg(move || ImageSrc::svg_markup(glyph().markup()))
+            .size(px(18.0))
+            .flex_none()
+            .text_color(color),
+    )
+    .size(px(36.0))
+    .on_press(press)
+}
+
+/// The star of a track: filled and amber while it is starred, a hairline of
+/// one while it is not.
+pub fn star_action(starred: impl Fn() -> bool + 'static, press: impl Fn() + 'static) -> View {
+    let starred = Rc::new(starred);
+    row_action(
+        {
+            let starred = Rc::clone(&starred);
+            move || {
+                if starred() {
+                    Icon::StarFilled
+                } else {
+                    Icon::Star
+                }
+            }
+        },
+        move || {
+            if starred() {
+                sleeve().accent
+            } else {
+                sleeve().faint
+            }
+        },
+        press,
+    )
+}
+
 /// A filled pill: the one accented action on a page.
 pub fn pill(label: &'static str, icon: Icon, press: impl Fn() + 'static) -> impl IntoElement {
     view()

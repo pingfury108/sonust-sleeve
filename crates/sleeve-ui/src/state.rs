@@ -1234,11 +1234,6 @@ impl AppState {
         self.save_outbox();
     }
 
-    /// How many plays are waiting to be reported.
-    pub fn pending_plays(&self) -> usize {
-        self.inner.outbox.borrow().len()
-    }
-
     /// Writes the outbox into the host's encrypted store.
     fn save_outbox(&self) {
         if !self.has_host() || nsh_core::element::try_os().is_none() {

@@ -128,6 +128,16 @@ fn screen(state: AppState) -> impl IntoElement {
                 move || pages::album(state.clone())
             },
         ))
+        .child(when(
+            {
+                let state = state.clone();
+                move || matches!(state.route(), Route::Playlist(_))
+            },
+            {
+                let state = state.clone();
+                move || pages::playlist(state.clone())
+            },
+        ))
 }
 
 /// The four tabs and the page of the one showing.

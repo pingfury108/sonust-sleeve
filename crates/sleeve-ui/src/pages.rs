@@ -21,13 +21,13 @@ use nsh_core::prelude::*;
 
 use crate::icons::Icon;
 use crate::state::{
-    AlbumState, AppState, ConnectionState, LibraryGroup, Route, SearchState, Tab, TestResult,
-    duration,
+    AlbumState, AppState, ConnectionState, LibraryGroup, LyricsState, PlaylistState, Route,
+    SearchState, Tab, TestResult, duration,
 };
 use crate::theme::{radius, sleeve};
 use crate::widgets::{
     album_row, cover, cover_fill, empty_state, field, ghost_pill, icon_button, page_head, pill,
-    section, shade, shelf_card, status_line, track_row,
+    row_action, section, shade, shelf_card, star_action, status_line, track_row,
 };
 
 /// The cover URL of a row's cover id, at `size`, when there is a connection.
@@ -663,7 +663,7 @@ fn content(state: AppState) -> impl IntoElement {
                 let state = state.clone();
                 move || state.group() == LibraryGroup::Playlists
             },
-            move || empty_state("还没有歌单", "在 Sonust 上建一个歌单，它会出现在这里。"),
+            move || playlists(state.clone()),
         ))
 }
 
@@ -822,6 +822,348 @@ fn artists(state: AppState) -> impl IntoElement {
                     )
             },
         )))
+}
+
+/// 歌单: the playlists the server holds, and a way to start a new one.
+///
+/// A new playlist takes the track playing now with it: an empty playlist is
+/// something to fill later, and the listener is usually listening to the
+/// thing they want in it.
+fn playlists(state: AppState) -> impl IntoElement {
+    let name = signal(String::new());
+    let create = {
+        let state = state.clone();
+        move || {
+            let text = name.get_untracked();
+            if text.trim().is_empty() {
+                return;
+            }
+            state.create_playlist(&text);
+            name.set(String::new());
+        }
+    };
+    let empty = {
+        let state = state.clone();
+        move || state.library().playlists.is_empty()
+    };
+    let fill = {
+        let state = state.clone();
+        move |text: &str| {
+            name.set(text.to_owned());
+            let _ = &state;
+        }
+    };
+    let _ = fill;
+
+    scroll().flex_1().scrollbar(false).child(
+        view()
+            .flex_col()
+            .pb(px(24.0))
+            // 新建歌单: a hairline field, and the one pill that makes it.
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        view()
+                            .flex_1()
+                            .h(px(44.0))
+                            .px_3()
+                            .rounded(move || px(radius()))
+                            .bg(move || sleeve().s1)
+                            .border_1()
+                            .border_color(move || sleeve().hair)
+                            .child(
+                                input()
+                                    .value(name)
+                                    .placeholder("新建歌单")
+                                    .auto_correct(false)
+                                    .h(px(42.0))
+                                    .text_size(px(15.0))
+                                    .text_color(move || sleeve().text)
+                                    .on_submit({
+                                        let create = create.clone();
+                                        move |_: &str| create()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .size(px(44.0))
+                            .flex_none()
+                            .rounded(px(999.0))
+                            .bg(move || sleeve().accent)
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.opacity(0.8))
+                            .on_press(create)
+                            .child(
+                                Icon::Plus
+                                    .sized(20.0)
+                                    .text_color(move || sleeve().on_accent),
+                            ),
+                    ),
+            )
+            .child(when(empty, move || {
+                text("还没有歌单")
+                    .px_4()
+                    .py_3()
+                    .text_size(px(13.0))
+                    .text_color(move || sleeve().muted)
+            }))
+            .child(
+                view().flex_col().children(
+                    state
+                        .library()
+                        .playlists
+                        .iter()
+                        .enumerate()
+                        .map(|(index, playlist)| {
+                            playlist_row(state.clone(), index, playlist).into_element()
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+    )
+}
+
+/// One playlist of the list.
+fn playlist_row(
+    state: AppState,
+    index: usize,
+    playlist: &sleeve_core::Playlist,
+) -> impl IntoElement {
+    let open = {
+        let state = state.clone();
+        let id = playlist.id.0.clone();
+        move || state.open_playlist(&id)
+    };
+    album_row(
+        art(state.clone(), playlist.cover_id.clone(), 160),
+        playlist.mark(),
+        shade(index),
+        playlist.name.clone(),
+        format!("{} 首", playlist.song_count),
+        open,
+    )
+}
+
+// ── 歌单页 ────────────────────────────────────────────────────────────────
+
+/// One playlist: its name, its tracks, and what can be done to it.
+pub fn playlist(state: AppState) -> impl IntoElement {
+    let close = {
+        let state = state.clone();
+        move || {
+            state.set_route(Route::Main);
+            state.set_group(LibraryGroup::Playlists);
+        }
+    };
+    view()
+        .flex_1()
+        .min_h_0()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .pt_3()
+                .pb_2()
+                .child(icon_button(Icon::ChevronDown, close))
+                .child(
+                    text("歌单")
+                        .text_size(px(12.0))
+                        .text_color(move || sleeve().muted),
+                ),
+        )
+        .child(when(
+            {
+                let state = state.clone();
+                move || matches!(state.playlist_state(), PlaylistState::Loading)
+            },
+            move || {
+                view().flex_1().px_4().pt_4().child(
+                    text("正在打开…")
+                        .text_size(px(13.0))
+                        .text_color(move || sleeve().muted),
+                )
+            },
+        ))
+        .child(when(
+            {
+                let state = state.clone();
+                move || matches!(state.playlist_state(), PlaylistState::Failed)
+            },
+            move || empty_state("打不开这个歌单", "稍后再试，或者换一个。"),
+        ))
+        .child(when(
+            {
+                let state = state.clone();
+                move || matches!(state.playlist_state(), PlaylistState::Loaded(_))
+            },
+            {
+                let state = state.clone();
+                move || {
+                    let detail = match state.playlist_state() {
+                        PlaylistState::Loaded(detail) => detail,
+                        _ => return view().into_element(),
+                    };
+                    playlist_page(state.clone(), detail)
+                }
+            },
+        ))
+}
+
+fn playlist_page(state: AppState, detail: Rc<sleeve_core::PlaylistDetail>) -> AnyElement {
+    let playlist = detail.playlist.clone();
+    let playlist_id = playlist.id.0.clone();
+    let play_all = {
+        let state = state.clone();
+        let detail = detail.clone();
+        move || state.play_playlist(&detail, None)
+    };
+    let add_now = {
+        let state = state.clone();
+        let id = playlist_id.clone();
+        move || state.add_now_playing_to(&id)
+    };
+    let delete = {
+        let state = state.clone();
+        let id = playlist_id.clone();
+        move || state.delete_playlist(&id)
+    };
+    let rows = detail
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let detail = detail.clone();
+            let press = {
+                let state = state.clone();
+                move || state.play_playlist(&detail, Some(index))
+            };
+            let playing = {
+                let state = state.clone();
+                let id = track.id.0.clone();
+                move || state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
+            };
+            let starred = {
+                let state = state.clone();
+                let id = track.id.0.clone();
+                move || state.is_starred(&id)
+            };
+            let star = {
+                let state = state.clone();
+                let track = track.clone();
+                move || state.toggle_star(&track)
+            };
+            let queue = {
+                let state = state.clone();
+                let track = track.clone();
+                move || state.enqueue(&track)
+            };
+            let remove = {
+                let state = state.clone();
+                let id = playlist_id.clone();
+                move || state.remove_from_playlist(&id, index)
+            };
+            queue_row(
+                state.clone(),
+                index,
+                track,
+                duration(track.duration_secs as f32),
+                playing,
+                press,
+                vec![
+                    star_action(starred, star).into_element(),
+                    row_action(|| Icon::Plus, move || sleeve().faint, queue).into_element(),
+                    row_action(|| Icon::Close, move || sleeve().faint, remove).into_element(),
+                ],
+            )
+            .into_element()
+        })
+        .collect::<Vec<_>>();
+
+    scroll()
+        .flex_1()
+        .scrollbar(false)
+        .child(
+            view()
+                .flex_col()
+                .pb(px(24.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .items_center()
+                        .px_4()
+                        .pt_2()
+                        .pb_4()
+                        .child(view().w(px(160.0)).child(cover_fill(
+                            art(state.clone(), playlist.cover_id.clone(), 480),
+                            playlist.mark(),
+                            shade(0),
+                        )))
+                        .child(
+                            text(playlist.name.clone())
+                                .mt_4()
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || sleeve().text),
+                        )
+                        .child(
+                            text(format!("{} 首", detail.tracks.len()))
+                                .mt_1()
+                                .text_size(px(14.0))
+                                .text_color(move || sleeve().muted),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .pt_5()
+                                .child(pill("播放", Icon::Play, play_all))
+                                .child(ghost_pill("把正在播放加入", add_now)),
+                        )
+                        .child(
+                            view().pt_3().child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .on_press(delete)
+                                    .active(|s| s.opacity(0.6))
+                                    .child(
+                                        Icon::Trash.sized(15.0).text_color(move || sleeve().muted),
+                                    )
+                                    .child(
+                                        text("删除这个歌单")
+                                            .text_size(px(13.0))
+                                            .text_color(move || sleeve().muted),
+                                    ),
+                            ),
+                        ),
+                )
+                .child(when(
+                    {
+                        let empty = rows.is_empty();
+                        move || empty
+                    },
+                    move || {
+                        empty_state(
+                            "这个歌单还是空的",
+                            "在正在播放时按上面的按钮，把那一首放进来。",
+                        )
+                    },
+                ))
+                .child(view().flex_col().children(rows)),
+        )
+        .into_element()
 }
 
 // ── 搜索 ──────────────────────────────────────────────────────────────────
@@ -1596,13 +1938,50 @@ pub fn now_playing(state: AppState) -> impl IntoElement {
                                 .text_color(move || sleeve().text),
                             )
                             .child(
-                                text({
-                                    let state = state.clone();
-                                    move || state.now().map(|now| now.artist).unwrap_or_default()
-                                })
-                                .mt_1()
-                                .text_size(px(16.0))
-                                .text_color(move || sleeve().muted),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text({
+                                            let state = state.clone();
+                                            move || {
+                                                state
+                                                    .now()
+                                                    .map(|now| now.artist)
+                                                    .unwrap_or_default()
+                                            }
+                                        })
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .mt_1()
+                                        .text_size(px(16.0))
+                                        .text_color(move || sleeve().muted),
+                                    )
+                                    // 收藏: the star of the track playing now,
+                                    // on the server as soon as it is tapped.
+                                    .child(star_action(
+                                        {
+                                            let state = state.clone();
+                                            move || {
+                                                state
+                                                    .now()
+                                                    .map(|now| state.is_starred(&now.id))
+                                                    .unwrap_or(false)
+                                            }
+                                        },
+                                        {
+                                            let state = state.clone();
+                                            move || {
+                                                if let Some(track) =
+                                                    state.queue_snapshot().current().cloned()
+                                                {
+                                                    state.toggle_star(&track);
+                                                }
+                                            }
+                                        },
+                                    )),
                             )
                             .child(when(
                                 {
@@ -1750,9 +2129,107 @@ pub fn now_playing(state: AppState) -> impl IntoElement {
                                 move || state.next()
                             }))
                             .child(transport_toggle(state.clone(), Toggle::Repeat)),
-                    ),
+                    )
+                    .child(lyrics_panel(state.clone())),
             ),
         )
+}
+
+/// 歌词: the words of the track under the transport.
+///
+/// A sheet the server timed is drawn as lines that say which one is playing,
+/// and a tap on a line goes there. A sheet with no times is drawn as plain
+/// words and never highlights anything: the page does not pretend to know
+/// where a line belongs. A track the server has no words for says so quietly.
+fn lyrics_panel(state: AppState) -> impl IntoElement {
+    view()
+        .w_full()
+        .items_center()
+        .pt_6()
+        .child(view().h(px(1.0)).w_full().bg(move || sleeve().hair))
+        .child(
+            view()
+                .w_full()
+                .pt_5()
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || matches!(state.lyrics(), LyricsState::None)
+                    },
+                    move || quiet_line("这首歌没有歌词"),
+                ))
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || matches!(state.lyrics(), LyricsState::Loading)
+                    },
+                    move || quiet_line("正在取歌词…"),
+                ))
+                .child(when(
+                    {
+                        let state = state.clone();
+                        move || matches!(state.lyrics(), LyricsState::Loaded(_))
+                    },
+                    move || lyrics_lines(state.clone()),
+                )),
+        )
+}
+
+/// One quiet line where a lyric sheet would be.
+fn quiet_line(sentence: &'static str) -> impl IntoElement {
+    view().w_full().items_center().child(
+        text(sentence)
+            .text_size(px(13.0))
+            .text_center()
+            .text_color(move || sleeve().muted),
+    )
+}
+
+/// The lines of the sheet on screen.
+fn lyrics_lines(state: AppState) -> impl IntoElement {
+    let LyricsState::Loaded(sheet) = state.lyrics() else {
+        return view().into_element();
+    };
+    let synced = sheet.synced();
+    let rows = sheet
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let words = line.text.clone();
+            let highlight = {
+                let state = state.clone();
+                move || state.lyric_line() == Some(index)
+            };
+            let color = {
+                let highlight = highlight.clone();
+                move || {
+                    if highlight() {
+                        sleeve().accent
+                    } else {
+                        sleeve().muted
+                    }
+                }
+            };
+            let mut row = view().w_full().items_center().py_2();
+            if synced {
+                // A timed line goes there when it is tapped.
+                let seek = {
+                    let state = state.clone();
+                    move || state.seek_to_line(index)
+                };
+                row = row.on_press(seek);
+            }
+            row.child(
+                text(words)
+                    .text_size(px(if synced { 16.0 } else { 14.0 }))
+                    .text_center()
+                    .text_color(color)
+                    .style_when(highlight, |s| s.font_weight(FontWeight::SEMIBOLD)),
+            )
+        })
+        .collect::<Vec<_>>();
+    view().w_full().flex_col().children(rows).into_element()
 }
 
 /// How far into the track playback is, 0 to 1.
@@ -1858,14 +2335,26 @@ pub fn queue(state: AppState) -> impl IntoElement {
 }
 
 /// The queue screen's list: the track playing, then what follows.
+///
+/// Every row says what can be done to it — the one playing can be starred, the
+/// ones after it can be moved up to play next or taken out — and the whole
+/// queue can be emptied. What each of those means is the reducer's rule; this
+/// only asks it.
 fn queue_body(state: AppState) -> impl IntoElement {
     let snapshot = state.queue_snapshot();
     let cursor = snapshot.cursor();
     let upcoming = snapshot
         .order()
         .iter()
-        .skip(cursor + 1)
-        .filter_map(|index| snapshot.tracks().get(*index).cloned())
+        .enumerate()
+        .filter(|(position, _)| *position > cursor)
+        .filter_map(|(position, index)| {
+            snapshot
+                .tracks()
+                .get(*index)
+                .cloned()
+                .map(|track| (position, track))
+        })
         .collect::<Vec<_>>();
     let current = snapshot.current().cloned();
 
@@ -1876,15 +2365,28 @@ fn queue_body(state: AppState) -> impl IntoElement {
             move || state.playing()
         };
         rows.push(
-            track_row(
-                art(state.clone(), track.cover_id.clone(), 120),
-                track.mark(),
-                shade(0),
-                track.title.clone(),
-                format!("{} · {}", track.artist, track.album),
+            queue_row(
+                state.clone(),
+                0,
+                track,
                 String::new(),
                 playing,
                 || {},
+                vec![
+                    star_action(
+                        {
+                            let state = state.clone();
+                            let id = track.id.0.clone();
+                            move || state.is_starred(&id)
+                        },
+                        {
+                            let state = state.clone();
+                            let track = track.clone();
+                            move || state.toggle_star(&track)
+                        },
+                    )
+                    .into_element(),
+                ],
             )
             .into_element(),
         );
@@ -1893,42 +2395,77 @@ fn queue_body(state: AppState) -> impl IntoElement {
     let upcoming_rows = upcoming
         .iter()
         .enumerate()
-        .map(|(offset, track)| {
-            let position = cursor + 1 + offset;
+        .map(|(offset, (position, track))| {
+            let position = *position;
             let jump = {
                 let state = state.clone();
                 move || state.jump_to(position)
+            };
+            let play_next = {
+                let state = state.clone();
+                move || state.queue_play_next(position)
+            };
+            let remove = {
+                let state = state.clone();
+                move || state.queue_remove_at(position)
             };
             let playing = {
                 let state = state.clone();
                 let id = track.id.0.clone();
                 move || state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
             };
-            track_row(
-                art(state.clone(), track.cover_id.clone(), 120),
-                track.mark(),
-                shade(offset + 1),
-                track.title.clone(),
-                format!("{} · {}", track.artist, track.album),
+            queue_row(
+                state.clone(),
+                offset + 1,
+                track,
                 duration(track.duration_secs as f32),
                 playing,
                 jump,
+                vec![
+                    row_action(|| Icon::PlayNext, move || sleeve().faint, play_next).into_element(),
+                    row_action(|| Icon::Close, move || sleeve().faint, remove).into_element(),
+                ],
             )
             .into_element()
         })
         .collect::<Vec<_>>();
+
+    let clear = {
+        let state = state.clone();
+        move || state.queue_clear()
+    };
+    let count = snapshot.len();
 
     scroll().flex_1().scrollbar(false).child(
         view()
             .flex_col()
             .pb(px(24.0))
             .child(
-                text("正在播放")
-                    .px_4()
-                    .pb_2()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || sleeve().muted),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pr_2()
+                    .child(
+                        text(format!("正在播放 · 队列里 {count} 首"))
+                            .px_4()
+                            .py_2()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || sleeve().muted),
+                    )
+                    .child(
+                        view()
+                            .on_press(clear)
+                            .px_2()
+                            .py_1p5()
+                            .active(|s| s.opacity(0.6))
+                            .child(
+                                text("清空")
+                                    .text_size(px(13.0))
+                                    .text_color(move || sleeve().muted),
+                            ),
+                    ),
             )
             .child(view().flex_col().children(rows))
             .child(
@@ -1942,4 +2479,74 @@ fn queue_body(state: AppState) -> impl IntoElement {
             )
             .child(view().flex_col().children(upcoming_rows)),
     )
+}
+
+/// One row of the queue: the sleeve, the track, its length when it is not the
+/// one playing, and the actions the row offers.
+fn queue_row(
+    state: AppState,
+    shade_index: usize,
+    track: &sleeve_core::Track,
+    length: String,
+    playing: impl Fn() -> bool + 'static,
+    press: impl Fn() + 'static,
+    actions: Vec<AnyElement>,
+) -> impl IntoElement {
+    let playing = Rc::new(playing);
+    let for_title = {
+        let playing = Rc::clone(&playing);
+        move || {
+            if playing() {
+                sleeve().accent
+            } else {
+                sleeve().text
+            }
+        }
+    };
+    let for_weight = move || playing();
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2p5()
+        .min_h(px(62.0))
+        .pl_4()
+        .pr_2()
+        .py_2()
+        .on_press(press)
+        .active(|s| s.bg(move || sleeve().s1))
+        .child(cover(
+            44.0,
+            art(state.clone(), track.cover_id.clone(), 120),
+            track.mark(),
+            shade(shade_index),
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .child(
+                    text(track.title.clone())
+                        .truncate()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(for_title)
+                        .style_when(for_weight, |s| s.font_weight(FontWeight::SEMIBOLD)),
+                )
+                .child(
+                    text(format!("{} · {}", track.artist, track.album))
+                        .mt_0p5()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || sleeve().muted),
+                ),
+        )
+        .child(
+            text(length)
+                .flex_none()
+                .tabular_nums()
+                .text_size(px(12.0))
+                .text_color(move || sleeve().muted),
+        )
+        .children(actions)
 }
