@@ -55,8 +55,38 @@ final class SleevePlayer implements Player.Listener {
     private String repeat = "off";
     private boolean shuffle;
     private boolean playing;
+    /** Where the plan itself put playback, before the player refined it. */
+    private int cursor;
 
     private boolean polling;
+    private boolean ticking;
+    /** When the snapshot was last written (elapsedRealtime). */
+    private long lastPersist;
+
+    /**
+     * What a persisted snapshot keeps of a track: everything the app needs to
+     * draw it and to rebuild its queue — and nothing that carries the
+     * credentials. The stream and cover URLs are not here; the app makes them
+     * again from the connection when it comes back.
+     */
+    private static final String[] KEPT_FIELDS = {
+        "id", "title", "artist", "album", "albumId", "cover", "durationMs", "playable",
+    };
+
+    /**
+     * The vault key the playback snapshot is kept under: the queue and where it
+     * was, so a process the system killed comes back where it stopped. It goes
+     * through {@link CredentialVault} because the queue is the listener's
+     * business as much as the credentials are, and the app's private files are
+     * not a place to leave it in the open.
+     */
+    private static final String PLAYBACK_KEY = "playback";
+
+    /** How often a playing snapshot is written while nothing else changes. */
+    private static final long PERSIST_EVERY_MS = 5_000;
+
+    /** How long a persisted snapshot is worth coming back to. */
+    private static final long PERSIST_FRESH_MS = 7L * 24 * 60 * 60 * 1000;
 
     private SleevePlayer(Context context) {
         this.context = context.getApplicationContext();
@@ -114,16 +144,19 @@ final class SleevePlayer implements Player.Listener {
         }
         if (plan.optBoolean("clear", false)) {
             items = new JSONArray();
+            cursor = 0;
             repeating("off");
             playing = false;
             player.clearMediaItems();
             player.stop();
+            forgetSnapshot();
             publish();
             return;
         }
 
         rev = plan.optLong("rev", rev);
         int cursor = Math.max(0, plan.optInt("cursor", 0));
+        this.cursor = cursor;
         playing = plan.optBoolean("playing", false);
         shuffle = plan.optBoolean("shuffle", shuffle);
         repeating(plan.optString("repeat", repeat));
@@ -147,6 +180,8 @@ final class SleevePlayer implements Player.Listener {
             player.prepare();
         }
         player.setPlayWhenReady(playing);
+        persistNow();
+        tickPersist();
     }
 
     private void repeating(String mode) {
@@ -194,6 +229,7 @@ final class SleevePlayer implements Player.Listener {
                 Player.EVENT_PLAY_WHEN_READY_CHANGED,
                 Player.EVENT_TIMELINE_CHANGED)) {
             publish();
+            persistThrottled();
         }
     }
 
@@ -305,6 +341,150 @@ final class SleevePlayer implements Player.Listener {
         }, 400);
     }
 
+    /**
+     * Keeps the queue and the position on disk while the music goes on, so a
+     * process the system kills can be opened again where it stopped.
+     *
+     * <p>Only while something is loaded: a queue that was never sent has
+     * nothing to remember. The write is throttled — position moves every tick,
+     * and a queue is worth restoring to within a few seconds, not to the
+     * millisecond.
+     */
+    private void persistThrottled() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (lastPersist != 0 && now - lastPersist < PERSIST_EVERY_MS / 2) {
+            return;
+        }
+        persistNow();
+    }
+
+    /** Writes the snapshot through the encrypted store. */
+    private void persistNow() {
+        try {
+            if (items.length() == 0 || player.getMediaItemCount() == 0) {
+                forgetSnapshot();
+                return;
+            }
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                // The stream and cover URLs carry the listener's credentials:
+                // the app rebuilds them from the connection when it comes back,
+                // so they are never written down.
+                JSONObject copy = new JSONObject();
+                for (String field : KEPT_FIELDS) {
+                    if (item.has(field)) {
+                        copy.put(field, item.opt(field));
+                    }
+                }
+                kept.put(copy);
+            }
+            JSONObject snapshot = new JSONObject();
+            snapshot.put("rev", rev);
+            snapshot.put("items", kept);
+            snapshot.put(
+                    "cursor",
+                    player.getMediaItemCount() > 0 ? player.getCurrentMediaItemIndex() : cursor);
+            snapshot.put("repeat", repeat);
+            snapshot.put("shuffle", shuffle);
+            snapshot.put("positionMs", Math.max(0, player.getCurrentPosition()));
+            long duration = player.getDuration();
+            snapshot.put("durationMs", duration == C.TIME_UNSET ? 0 : Math.max(0, duration));
+            snapshot.put("savedAt", System.currentTimeMillis());
+            CredentialVault.save(context, PLAYBACK_KEY, snapshot.toString());
+            lastPersist = android.os.SystemClock.elapsedRealtime();
+        } catch (Exception e) {
+            Log.w(TAG, "persist: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * Writes the snapshot every few seconds while the player holds a queue.
+     *
+     * <p>A background playback moves its position without the player emitting
+     * anything for it (a screen is not watching), so the position is written on
+     * a clock of its own rather than on events.
+     */
+    private void tickPersist() {
+        if (ticking) {
+            return;
+        }
+        ticking = true;
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!ticking) {
+                    return;
+                }
+                if (player.getMediaItemCount() == 0) {
+                    ticking = false;
+                    return;
+                }
+                persistNow();
+                main.postDelayed(this, PERSIST_EVERY_MS);
+            }
+        }, PERSIST_EVERY_MS);
+    }
+
+    /** Forgets the snapshot: the queue was cleared. */
+    private void forgetSnapshot() {
+        CredentialVault.clear(context, PLAYBACK_KEY);
+        lastPersist = 0;
+    }
+
+    /** The queue this process left, when there is no live player to ask. */
+    private static JSONObject restored(Context context) {
+        JSONObject hello = new JSONObject();
+        try {
+            hello.put("v", PROTOCOL);
+            String sealed = CredentialVault.load(context, PLAYBACK_KEY);
+            if (sealed == null) {
+                return hello;
+            }
+            JSONObject snapshot = new JSONObject(sealed);
+            JSONArray kept = snapshot.optJSONArray("items");
+            if (kept == null || kept.length() == 0) {
+                return hello;
+            }
+            long savedAt = snapshot.optLong("savedAt", 0);
+            if (savedAt > 0 && System.currentTimeMillis() - savedAt > PERSIST_FRESH_MS) {
+                return hello;
+            }
+            hello.put("rev", snapshot.optLong("rev", 1));
+            hello.put("items", kept);
+            hello.put("cursor", snapshot.optInt("cursor", 0));
+            hello.put("repeat", snapshot.optString("repeat", "off"));
+            hello.put("shuffle", snapshot.optBoolean("shuffle", false));
+            // Nothing is sounding: a restored queue is shown where it stopped,
+            // and it plays again when the listener asks it to.
+            hello.put("playing", false);
+            hello.put("restored", true);
+            hello.put("positionMs", snapshot.optLong("positionMs", 0));
+            hello.put("durationMs", snapshot.optLong("durationMs", 0));
+        } catch (Exception e) {
+            Log.w(TAG, "restored: " + e.getClass().getSimpleName());
+        }
+        return hello;
+    }
+
+    /**
+     * What the app opens on: the live player's queue when this process has
+     * one, else the queue the last process left.
+     */
+    static JSONObject snapshotFor(Context context) {
+        SleevePlayer player = peek();
+        if (player != null) {
+            JSONObject live = player.snapshot();
+            if (live.has("items")) {
+                return live;
+            }
+        }
+        return restored(context);
+    }
+
     private static void send(JSONObject state) {
         PlayerBridge.publish(state);
     }
@@ -313,6 +493,7 @@ final class SleevePlayer implements Player.Listener {
     void release() {
         main.removeCallbacksAndMessages(null);
         polling = false;
+        ticking = false;
         player.removeListener(this);
         session.release();
         player.release();

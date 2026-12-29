@@ -38,8 +38,11 @@ final class PlayerBridge {
         app = activity.getApplicationContext();
 
         nshView.handle("player.hello", (data, reply) -> {
-            SleevePlayer player = SleevePlayer.peek();
-            reply.resolve(player == null ? empty() : player.snapshot());
+            // The live player when this process has one, else the queue the
+            // last process left in the encrypted store: a screen rebuilt after
+            // the app was killed comes back where the music was.
+            Context context = app;
+            reply.resolve(context == null ? empty() : SleevePlayer.snapshotFor(context));
         });
 
         nshView.handle("player.sync", (data, reply) -> {

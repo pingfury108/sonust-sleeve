@@ -1,17 +1,26 @@
-//! Sleeve's settings on disk: which server, which user, and the credential
-//! that opens it.
+//! Sleeve's settings: which server, which user, and the credential that opens
+//! it.
 //!
-//! Where the file lives is the caller's business — the app hands it the
-//! directory its platform gives an app for its own data, which on Android is
-//! the app's private sandbox (`/data/data/<package>/files`), readable only by
-//! that app's uid. This crate writes the file with owner-only permissions, and
-//! that is the whole of its security story: it does not pretend to encrypt,
-//! and [`Connection`]'s `Debug` redacts the credential so a log line cannot
-//! leak one.
+//! Where the bytes live is the caller's business, and there are two answers:
 //!
-//! A store that cannot be read is not an error to shout about: a missing or
-//! unreadable file means "not connected yet", which the app shows as exactly
-//! that.
+//! * **A vault** — on Android the host app (`apps/android`) keeps the record in
+//!   a value encrypted with an AES-GCM key that never leaves the Android
+//!   Keystore, and hands this crate only an opaque string.
+//! * **A file** — `connection.json` in the app's private data directory,
+//!   readable only by that app's uid (0600). This is the fallback where no
+//!   vault exists: the plain `nsh package` runtime on a phone, a desktop, the
+//!   tests.
+//!
+//! [`resolve`] is the whole of the decision between them, as a pure function:
+//! it says which copy wins, whether the `password` has to be written into the vault
+//! (migration off a phone that was already connected), and whether the
+//! plaintext file has to go. The caller does the I/O; this crate never
+//! touches a vault, so it stays testable with `cargo test`.
+//!
+//! [`Connection`]'s `Debug` redacts the credential, and nothing here logs, so
+//! a log line cannot leak one. A record that cannot be read is not an error to
+//! shout about: a missing, corrupt or unreadable record means "not connected
+//! yet", which the app shows as exactly that.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -66,6 +75,87 @@ fn redacted(value: &str) -> &'static str {
     }
 }
 
+/// The key the connection is kept under, in a vault or a settings file.
+pub const CONNECTION_KEY: &str = "connection";
+
+/// The file's name inside the app's data directory: the fallback store, and
+/// where a build from before the vault kept its credentials.
+pub const FILE_NAME: &str = "connection.json";
+
+/// A connection as the bytes a vault holds, or the text of the file.
+///
+/// One encoding for both: a record written by the file store has to be
+/// readable by the vault (migration) and the other way round.
+pub fn encode(connection: &Connection) -> String {
+    let json = serde_json::json!({
+        "server": connection.server,
+        "user": connection.user,
+        "apiKey": connection.api_key,
+        "password": connection.password,
+    });
+    serde_json::to_string(&json).unwrap_or_default()
+}
+
+/// The connection those bytes hold, when they hold one.
+///
+/// A record that is not JSON, that lost its shape, or that names no server is
+/// no connection: the app then asks for the settings again instead of failing
+/// to start.
+pub fn decode(text: &str) -> Option<Connection> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let text_of = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let connection = Connection {
+        server: text_of("server"),
+        user: text_of("user"),
+        api_key: text_of("apiKey"),
+        password: text_of("password"),
+    };
+    (!connection.server.trim().is_empty()).then_some(connection)
+}
+
+/// What to do with what was found: the connection to use, and the tidying up
+/// that goes with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// The connection the app should connect with.
+    pub connection: Connection,
+    /// Whether the vault has no usable record and this one has to be written
+    /// into it — the migration off a phone whose credentials were only ever in
+    /// the plaintext file.
+    pub write_vault: bool,
+    /// Whether a plaintext file is still there and has to be deleted: once the
+    /// vault holds the credential, the copy in the app's directory is a
+    /// credential lying around in the open.
+    pub clear_file: bool,
+}
+
+/// Which credential to use, out of what the vault and the plaintext file hold.
+///
+/// The vault wins whenever it holds a readable record, and a plaintext file
+/// next to it is cleared. A vault that is empty, unreadable or corrupt falls
+/// back to the file — and then the record is written into the vault and the
+/// file removed. Nothing anywhere means nothing: the app is not configured.
+pub fn resolve(vault: Option<&str>, legacy: Option<Connection>) -> Option<Resolution> {
+    match vault.and_then(decode) {
+        Some(connection) => Some(Resolution {
+            connection,
+            write_vault: false,
+            clear_file: legacy.is_some(),
+        }),
+        None => legacy.map(|connection| Resolution {
+            connection,
+            write_vault: true,
+            clear_file: true,
+        }),
+    }
+}
+
 /// Why a save did not happen.
 #[derive(Debug)]
 pub enum StoreError {
@@ -83,14 +173,11 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// The settings file, in the directory the app was given.
+/// The fallback store: `connection.json` in the directory the app was given.
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
 }
-
-/// The file's name inside the app's data directory.
-pub const FILE_NAME: &str = "connection.json";
 
 impl Store {
     /// A store whose file is `connection.json` in `dir`.
@@ -106,26 +193,8 @@ impl Store {
     }
 
     /// The saved connection, or `None` when there is none to read.
-    ///
-    /// A file that is not JSON, or that lost its shape, reads as `None`: the
-    /// app then asks for the settings again instead of failing to start.
     pub fn load(&self) -> Option<Connection> {
-        let text = std::fs::read_to_string(&self.path).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let text_of = |key: &str| {
-            value
-                .get(key)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let connection = Connection {
-            server: text_of("server"),
-            user: text_of("user"),
-            api_key: text_of("apiKey"),
-            password: text_of("password"),
-        };
-        (!connection.server.is_empty()).then_some(connection)
+        decode(&std::fs::read_to_string(&self.path).ok()?)
     }
 
     /// Writes `connection`, readable only by this user.
@@ -133,15 +202,7 @@ impl Store {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
         }
-        let json = serde_json::json!({
-            "server": connection.server,
-            "user": connection.user,
-            "apiKey": connection.api_key,
-            "password": connection.password,
-        });
-        let text = serde_json::to_string_pretty(&json).map_err(|_| {
-            StoreError::Io(std::io::Error::other("could not serialize the settings"))
-        })?;
+        let text = encode(connection);
         std::fs::write(&self.path, text).map_err(StoreError::Io)?;
         restrict(&self.path).map_err(StoreError::Io)?;
         Ok(())
@@ -291,5 +352,55 @@ mod tests {
             text.contains("10.0.0.2"),
             "the address is not a secret: {text}"
         );
+    }
+
+    #[test]
+    fn the_record_is_the_same_bytes_in_a_vault_and_in_a_file() {
+        let encoded = encode(&connection());
+        assert_eq!(decode(&encoded), Some(connection()));
+        // What a build from before the vault wrote: the same keys.
+        let old = r#"{
+            "server": "http://10.0.0.2:4533",
+            "user": "admin",
+            "apiKey": "a-key",
+            "password": ""
+        }"#;
+        assert_eq!(decode(old), Some(connection()));
+        assert_eq!(decode(""), None);
+        assert_eq!(decode("garbage"), None);
+        assert_eq!(decode(r#"{"server":"  "}"#), None);
+    }
+
+    #[test]
+    fn a_vault_holding_a_record_is_used_and_the_plaintext_file_goes() {
+        let vault = encode(&connection());
+        let resolution = resolve(Some(&vault), Some(connection())).expect("a connection");
+        assert_eq!(resolution.connection, connection());
+        assert!(!resolution.write_vault, "the vault already holds it");
+        assert!(resolution.clear_file, "a leftover file is deleted");
+
+        // Nothing else on disk: nothing to clear.
+        let only_vault = resolve(Some(&vault), None).expect("a connection");
+        assert!(!only_vault.clear_file);
+    }
+
+    #[test]
+    fn a_phone_connected_before_the_vault_has_its_record_migrated() {
+        let resolution = resolve(None, Some(connection())).expect("a connection");
+        assert_eq!(resolution.connection, connection());
+        assert!(resolution.write_vault, "the file's record moves into the vault");
+        assert!(resolution.clear_file, "and the plaintext file is deleted");
+    }
+
+    #[test]
+    fn an_empty_or_corrupt_vault_falls_back_to_the_file_and_then_to_nothing() {
+        // Empty vault, no file: not connected.
+        assert_eq!(resolve(None, None), None);
+        // A vault whose bytes do not read as a connection is no record at all.
+        assert_eq!(resolve(Some("not-a-record"), None), None);
+        // With a file beside it, the file is used and re-written to the vault.
+        let recovered = resolve(Some("not-a-record"), Some(connection())).expect("a connection");
+        assert!(recovered.write_vault);
+        assert!(recovered.clear_file);
     }
 }

@@ -19,7 +19,7 @@ use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use sleeve_core::{AlbumDetail, Library, Queue, Repeat, SearchResults, Track};
 use sleeve_sonust::{Kind, Secret, ServerInfo, SonustError, Target};
-use sleeve_store::{Connection, Store};
+use sleeve_store::{CONNECTION_KEY, Connection, Store, encode};
 
 use crate::api::Api;
 use crate::host;
@@ -274,7 +274,8 @@ struct Inner {
     started: Signal<bool>,
     playback: Signal<Playback>,
     /// Whether an Android host (Media3, in `apps/android`) is playing: the
-    /// plan goes to it instead of to nsh's own `audio_player`.
+    /// plan goes to it instead of to nsh's own `audio_player`. It is also the
+    /// host that seals the credentials.
     host: Signal<bool>,
     /// The queue's revision: one more each time the play order changes, so
     /// the host is only sent a whole queue when it has to be.
@@ -284,6 +285,10 @@ struct Inner {
     /// The id of the track whose stream is loaded, so a re-selection of the
     /// same track resumes instead of reloading.
     loaded: RefCell<Option<String>>,
+    /// Where a restored queue was when the app was killed, to be seeked to the
+    /// next time the host is handed the queue (so pressing play resumes where
+    /// the listener stopped rather than at the top of the track).
+    restore_seek: Cell<Option<u64>>,
 
     // The settings form.
     form_server: Signal<String>,
@@ -292,15 +297,16 @@ struct Inner {
     formpassword: Signal<String>,
     testing: Signal<bool>,
     test_result: Signal<Option<TestResult>>,
+    /// Whether the "clear the saved connection" button is waiting for a second
+    /// press, so one tap on a settings page cannot forget the server.
+    confirming_clear: Signal<bool>,
 }
 
 impl AppState {
-    /// The app's state, read from disk, and connected when it remembers a
-    /// server.
+    /// The app's state, its credentials read and its host asked, then
+    /// connected when there is a server to connect to.
     pub fn new() -> Self {
         let store = data_dir().map(|dir| Store::new(dir.join("sleeve")));
-        let saved = store.as_ref().and_then(Store::load).unwrap_or_default();
-
         let state = Self {
             inner: Rc::new(Inner {
                 store,
@@ -321,17 +327,97 @@ impl AppState {
                 queue_rev: Cell::new(1),
                 host_rev: Cell::new(0),
                 loaded: RefCell::new(None),
-                form_server: signal(saved.server.clone()),
-                form_user: signal(saved.user.clone()),
-                form_key: signal(saved.api_key.clone()),
-                formpassword: signal(saved.password.clone()),
+                restore_seek: Cell::new(None),
+                form_server: signal(String::new()),
+                form_user: signal(String::new()),
+                form_key: signal(String::new()),
+                formpassword: signal(String::new()),
                 testing: signal(false),
                 test_result: signal(None),
+                confirming_clear: signal(false),
             }),
         };
-        state.hello();
-        state.probe_host();
+        // The host is what holds the credentials and the queue, and it can
+        // only be asked from a task. Without an engine there is no host, no
+        // channel and no directory: that is a unit test, and it starts with
+        // nothing in its hands.
+        if nsh_core::element::try_os().is_some() {
+            state.boot();
+        }
         state
+    }
+
+    /// Startup, in the order the app needs it: ask the host who it is and what
+    /// the music was doing, then read the credentials, then connect.
+    fn boot(&self) {
+        let state = self.clone();
+        app_task(async move {
+            let hello = host::hello().await;
+            let host = hello.is_some();
+            if let Some(hello) = hello {
+                state.inner.host.set(true);
+                if let Some(snapshot) = host::snapshot_of(&hello) {
+                    state.restore(&snapshot);
+                }
+            }
+            if let Some(connection) = state.load_connection(host).await {
+                state.fill_form(&connection);
+                state.connect(connection);
+            }
+        });
+    }
+
+    /// The credentials, wherever this build of the app keeps them.
+    ///
+    /// With an Android host they are in its encrypted store, sealed with a key
+    /// the Android Keystore holds. A connection a build from before that store
+    /// left in the app's private directory is moved into the store and the
+    /// plaintext file deleted; a store that is empty, unreadable or corrupt
+    /// falls back to the file, and a file that is not there either means the
+    /// app is not configured yet.
+    async fn load_connection(&self, host: bool) -> Option<Connection> {
+        let legacy = self.inner.store.as_ref().and_then(Store::load);
+        if !host {
+            return legacy;
+        }
+        let sealed = host::vault_load(CONNECTION_KEY).await;
+        let resolution = sleeve_store::resolve(sealed.as_deref(), legacy)?;
+        if resolution.write_vault {
+            host::vault_save(CONNECTION_KEY, &encode(&resolution.connection)).await;
+        }
+        if resolution.clear_file {
+            self.forget_legacy_file();
+        }
+        Some(resolution.connection)
+    }
+
+    /// Deletes the plaintext file, when a build from before the encrypted
+    /// store wrote one.
+    fn forget_legacy_file(&self) {
+        if let Some(store) = &self.inner.store {
+            let _ = store.clear();
+        }
+    }
+
+    /// Puts a connection into the settings form, so the settings page shows
+    /// what the app is connected with.
+    fn fill_form(&self, connection: &Connection) {
+        self.inner.form_server.set(connection.server.clone());
+        self.inner.form_user.set(connection.user.clone());
+        self.inner.form_key.set(connection.api_key.clone());
+        self.inner
+            .formpassword
+            .set(connection.password.clone());
+    }
+
+    /// What the settings form holds.
+    fn form_connection(&self) -> Connection {
+        Connection {
+            server: self.inner.form_server.get_untracked().trim().to_owned(),
+            user: self.inner.form_user.get_untracked().trim().to_owned(),
+            api_key: self.inner.form_key.get_untracked(),
+            password: self.inner.formpassword.get_untracked(),
+        }
     }
 
     /// Starts the media session's transport handlers, which stay for the
@@ -357,30 +443,6 @@ impl AppState {
         on_host_event("player.state", move |data| state.host_state(data));
     }
 
-    /// Asks whether an Android host is playing for this build of the app.
-    ///
-    /// The plain nsh runtime (`nsh package --target android`) answers nothing
-    /// and nsh's own `audio_player` stays in charge; `apps/android` answers
-    /// with what it is playing, which is what a screen rebuilt while the
-    /// service played on needs to show where the music is.
-    fn probe_host(&self) {
-        // Without an engine there is no channel to ask on — and nothing to
-        // ask (a unit test drives this state with no host at all).
-        if nsh_core::element::try_os().is_none() {
-            return;
-        }
-        let state = self.clone();
-        app_task(async move {
-            let Some(hello) = host::hello().await else {
-                return;
-            };
-            state.inner.host.set(true);
-            if let Some(snapshot) = host::snapshot_of(&hello) {
-                state.restore(&snapshot);
-            }
-        });
-    }
-
     /// Whether the Android host is playing instead of nsh's own player.
     pub fn has_host(&self) -> bool {
         self.inner.host.get()
@@ -404,11 +466,16 @@ impl AppState {
             return;
         };
         self.inner.queue.set(queue);
-        // The host already holds this queue: nothing is sent until the user
-        // changes something.
         let rev = snapshot.rev.max(self.inner.queue_rev.get());
         self.inner.queue_rev.set(rev);
-        self.inner.host_rev.set(rev);
+        // A host that is playing this queue already holds it, and nothing is
+        // sent to it until the listener changes something. A queue it only
+        // remembered is not in a player: the next plan has to carry the items,
+        // and the position the listener stopped at.
+        self.inner.host_rev.set(if snapshot.restored { 0 } else { rev });
+        if snapshot.restored && snapshot.position_ms > 0 {
+            self.inner.restore_seek.set(Some(snapshot.position_ms));
+        }
         self.inner.started.set(true);
         self.inner.playback.update(|playback| {
             playback.position = snapshot.position_ms as f32 / 1000.0;
@@ -418,23 +485,6 @@ impl AppState {
                 playback.duration = snapshot.duration_ms as f32 / 1000.0;
             }
         });
-    }
-
-    /// Connects if there is a saved connection.
-    fn hello(&self) {
-        let server = self.inner.form_server.get_untracked();
-        let user = self.inner.form_user.get_untracked();
-        let key = self.inner.form_key.get_untracked();
-        let password = self.inner.formpassword.get_untracked();
-        let connection = Connection {
-            server,
-            user,
-            api_key: key,
-            password,
-        };
-        if connection.is_complete() {
-            self.connect(connection);
-        }
     }
 
     // ── reading state ─────────────────────────────────────────────────────
@@ -609,30 +659,68 @@ impl AppState {
         }
     }
 
-    /// Reads the settings form and connects with it, saving when the app has
-    /// somewhere to save to.
+    /// Reads the settings form and connects with it, keeping it where this
+    /// build of the app keeps credentials: the host's encrypted store when
+    /// there is one, the private file otherwise.
     pub fn save_settings(&self) {
-        let connection = Connection {
-            server: self.inner.form_server.get_untracked().trim().to_owned(),
-            user: self.inner.form_user.get_untracked().trim().to_owned(),
-            api_key: self.inner.form_key.get_untracked(),
-            password: self.inner.formpassword.get_untracked(),
-        };
-        if let Some(store) = &self.inner.store {
+        let connection = self.form_connection();
+        self.inner.route.set(Route::Main);
+        if self.has_host() {
+            // The host seals it with a key the Android Keystore holds and
+            // never gives out; the app only ever sees the connection it typed.
+            let state = self.clone();
+            let stored = connection.clone();
+            app_task(async move {
+                host::vault_save(CONNECTION_KEY, &encode(&stored)).await;
+                // A file an earlier build wrote is a credential in the open.
+                state.forget_legacy_file();
+            });
+        } else if let Some(store) = &self.inner.store {
             let _ = store.save(&connection);
         }
-        self.inner.route.set(Route::Main);
         self.connect(connection);
+    }
+
+    /// Forgets the saved connection: the next start is a first start.
+    ///
+    /// The encrypted store's record and the private file both go, so nothing
+    /// that can open the server is left behind. Pressing it twice is fine.
+    pub fn forget_connection(&self) {
+        self.inner.confirming_clear.set(false);
+        self.fill_form(&Connection::default());
+        self.inner.api.borrow_mut().take();
+        self.inner.library.set(Rc::new(Library::empty()));
+        self.inner.search.set(SearchState::Idle);
+        self.inner.connection.set(ConnectionState::Unconfigured);
+        // The file first: it is the one that needs no channel.
+        self.forget_legacy_file();
+        // The vault takes a call, and a call needs an engine to run on.
+        if self.has_host() && nsh_core::element::try_os().is_some() {
+            app_task(async move {
+                host::vault_clear(CONNECTION_KEY).await;
+            });
+        }
+    }
+
+    /// Whether the settings page is waiting for a second press of the clear
+    /// button.
+    pub fn confirming_clear(&self) -> bool {
+        self.inner.confirming_clear.get()
+    }
+
+    /// The settings page's clear button: the first press asks, the second one
+    /// forgets the connection.
+    pub fn press_clear(&self) {
+        if self.inner.confirming_clear.get() {
+            self.forget_connection();
+        } else {
+            self.inner.confirming_clear.set(true);
+        }
     }
 
     /// Tests the form's server and credentials without keeping them.
     pub fn test_connection(&self) {
-        let connection = Connection {
-            server: self.inner.form_server.get_untracked().trim().to_owned(),
-            user: self.inner.form_user.get_untracked().trim().to_owned(),
-            api_key: self.inner.form_key.get_untracked(),
-            password: self.inner.formpassword.get_untracked(),
-        };
+        let connection = self.form_connection();
         if !connection.is_complete() {
             self.inner.test_result.set(Some(TestResult::Unreachable));
             return;
@@ -1029,6 +1117,15 @@ impl AppState {
             self.inner.host_rev.set(rev);
         }
 
+        // A queue the host only remembered comes with the position the
+        // listener stopped at: the first plan that hands it the items also
+        // seeks there, so pressing play resumes rather than starts over.
+        let seek_ms = seek_ms.or_else(|| {
+            changed
+                .then(|| self.inner.restore_seek.take())
+                .unwrap_or(None)
+        });
+
         let plan = host::plan(
             rev,
             items.as_deref(),
@@ -1386,6 +1483,82 @@ mod tests {
             state.set_server("http://10.0.0.2:4533");
             state.set_user("admin");
             state.save_settings();
+            assert_eq!(state.connection(), ConnectionState::Unconfigured);
+        });
+    }
+
+    /// A queue as the Android host reports it: `restored` says whether it is
+    /// the live player or a record of one the system killed.
+    fn snapshot(restored: bool) -> host::Snapshot {
+        host::Snapshot {
+            rev: 7,
+            tracks: mock::library().songs.into_iter().take(3).collect(),
+            cursor: 1,
+            repeat: Repeat::One,
+            shuffle: true,
+            playing: !restored,
+            duration_ms: 30_000,
+            position_ms: 12_500,
+            restored,
+        }
+    }
+
+    #[test]
+    fn a_queue_the_host_remembered_comes_back_stopped_where_it_stopped() {
+        with_runtime(|| {
+            let state = AppState::new();
+            let expected = snapshot(true);
+            state.restore(&expected);
+
+            // The queue, the track under the cursor and the mode all came back.
+            assert!(state.mini_visible());
+            assert!(!state.playing(), "a remembered queue is not sounding");
+            let now = state.now().expect("a track to show");
+            assert_eq!(now.title, expected.tracks[1].title);
+            assert!(!now.playing);
+            assert_eq!(state.queue_snapshot().len(), 3);
+            assert!(state.shuffle());
+            assert_eq!(state.repeat(), Repeat::One);
+            assert_eq!(state.playback().position, 12.5);
+
+            // The host holds no player for this queue: the next plan has to
+            // carry the items, and the position to resume at.
+            assert_eq!(state.inner.host_rev.get(), 0);
+            assert_eq!(state.inner.restore_seek.get(), Some(12_500));
+        });
+    }
+
+    #[test]
+    fn a_queue_the_host_is_playing_is_not_sent_back_to_it() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.restore(&snapshot(false));
+
+            // The host is playing it: it already has the queue, and there is
+            // nothing to seek.
+            assert!(state.inner.host_rev.get() > 0);
+            assert_eq!(state.inner.restore_seek.get(), None);
+            assert!(state.playback().sounding);
+        });
+    }
+
+    #[test]
+    fn the_clear_button_asks_once_and_then_forgets_the_connection() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.set_server("http://10.0.0.2:4533");
+            state.set_user("admin");
+            state.set_key("a-key");
+
+            state.press_clear();
+            assert!(state.confirming_clear(), "one tap only asks");
+            assert_eq!(state.form_server(), "http://10.0.0.2:4533");
+
+            state.press_clear();
+            assert!(!state.confirming_clear());
+            assert_eq!(state.form_server(), "");
+            assert_eq!(state.form_user(), "");
+            assert_eq!(state.form_key(), "");
             assert_eq!(state.connection(), ConnectionState::Unconfigured);
         });
     }

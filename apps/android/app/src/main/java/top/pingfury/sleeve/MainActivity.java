@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
         view.setErrorListener(message -> Log.e(TAG, "nsh: " + message));
         setContentView(view);
         PlayerBridge.attach(this, view);
+        VaultBridge.attach(view);
         view.runRustApp("nsh");
         askForNotifications();
     }

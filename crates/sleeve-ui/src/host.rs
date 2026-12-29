@@ -1,14 +1,17 @@
-//! The Android host's player, as the app sees it.
+//! The Android host, as the app sees it: the player and the encrypted store.
 //!
 //! Two builds of Sleeve reach a phone:
 //!
 //! * `apps/android` — the app itself: a thin Android host that embeds this
 //!   nsh app and adds Media3's `ExoPlayer` in a foreground
 //!   `MediaSessionService`. That service is what keeps the music going when
-//!   the screen is off and the app is in the background.
+//!   the screen is off and the app is in the background, and it is where the
+//!   credentials are sealed with an Android Keystore key ([`vault_load`],
+//!   [`vault_save`], [`vault_clear`]).
 //! * `nsh package --target android` — the plain nsh runtime, with nsh's own
 //!   `audio_player` ([`crate::player`]). Nothing answers on the host channel
-//!   there, and the app falls back to it.
+//!   there: the app falls back to that player, and to `sleeve-store`'s file
+//!   for its credentials.
 //!
 //! The channel between this app and its Android host is nsh's host channel:
 //! the app calls `player.hello` and `player.sync`, the host sends
@@ -22,7 +25,12 @@
 //!   to move on when the app is gone.
 //! * The host sends what only the decoder knows: whether it sounds, where it
 //!   is, how long the track is, and — after a media key, a lock screen
-//!   control or the end of a track — which track it is on now.
+//!   control or the end of a track — which track it is on now. When the
+//!   process was killed and the app opened again, what it answers is the
+//!   queue the last process left, with `"restored": true`.
+//! * The credentials and the playback queue travel through the host's
+//!   encrypted store as opaque strings ([`vault_load`] and friends): the app
+//!   decides what they mean, the host only seals them.
 //!
 //! Neither direction logs anything, and no credential crosses except inside
 //! the stream and cover URLs the host loads itself.
@@ -34,6 +42,62 @@ use sleeve_core::{AlbumId, Repeat, Track, TrackId};
 
 /// The revision of this channel: a host of another one is not spoken to.
 pub const PROTOCOL: i64 = 1;
+
+/// The revision of the encrypted store's calls.
+pub const VAULT_PROTOCOL: i64 = 1;
+
+/// The value held under `key` in the host's encrypted store, when it holds
+/// one. `None` where there is no host (the plain nsh runtime, a desktop), or
+/// where the host could not open the record.
+pub async fn vault_load(key: &str) -> Option<String> {
+    let answer = host_call(
+        "vault.load",
+        json!({ "v": VAULT_PROTOCOL, "key": key }),
+    )
+    .await
+    .ok()?;
+    if answer.get("v").and_then(JsonValue::as_i64).unwrap_or(0) != VAULT_PROTOCOL {
+        return None;
+    }
+    answer
+        .get("value")
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+}
+
+/// Seals `value` into the host's encrypted store under `key`. Whether it was
+/// kept; `false` everywhere there is no host.
+pub async fn vault_save(key: &str, value: &str) -> bool {
+    let answer = host_call(
+        "vault.save",
+        json!({ "v": VAULT_PROTOCOL, "key": key, "value": value }),
+    )
+    .await
+    .ok();
+    kept(answer.as_ref())
+}
+
+/// Forgets the value under `key`.
+pub async fn vault_clear(key: &str) -> bool {
+    let answer = host_call(
+        "vault.clear",
+        json!({ "v": VAULT_PROTOCOL, "key": key }),
+    )
+    .await
+    .ok();
+    kept(answer.as_ref())
+}
+
+/// Whether the host said it did what was asked.
+fn kept(answer: Option<&JsonValue>) -> bool {
+    answer.is_some_and(|answer| {
+        answer.get("v").and_then(JsonValue::as_i64).unwrap_or(0) == VAULT_PROTOCOL
+            && answer
+                .get("ok")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+    })
+}
 
 /// One track of the plan: everything the host needs to play it and to show it
 /// in the system's media controls, and everything the app needs to rebuild
@@ -190,6 +254,10 @@ pub struct Snapshot {
     pub duration_ms: u64,
     /// How far into the plan, in milliseconds.
     pub position_ms: u64,
+    /// Whether this is a queue the host remembered from a process the system
+    /// killed (`true`), rather than one it is playing right now. A restored
+    /// queue is a record, not a player: nothing sounds until the listener asks.
+    pub restored: bool,
 }
 
 /// Reads the answer to `player.hello`, when the host has a queue.
@@ -232,6 +300,10 @@ pub fn snapshot_of(hello: &JsonValue) -> Option<Snapshot> {
             .get("positionMs")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0),
+        restored: hello
+            .get("restored")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -352,11 +424,40 @@ mod tests {
         assert!(snapshot.shuffle);
         assert!(snapshot.playing);
         assert_eq!(snapshot.position_ms, 12_000);
+        assert!(!snapshot.restored, "a live player's queue is not a record");
 
         // Nothing loaded: no snapshot to restore, and a hello from another
         // revision is not read at all.
         assert_eq!(snapshot_of(&json!({ "v": PROTOCOL, "items": [] })), None);
         assert_eq!(snapshot_of(&json!({ "v": PROTOCOL })), None);
         assert_eq!(snapshot_of(&json!({ "v": 2, "items": [] })), None);
+    }
+
+    #[test]
+    fn a_queue_the_host_remembered_says_it_is_a_record_not_a_player() {
+        let hello = json!({
+            "v": PROTOCOL,
+            "rev": 4,
+            "items": [
+                // A persisted item has no stream URL: the app rebuilds it from
+                // the connection, so no credential is ever written down.
+                json!({ "id": "tr-3", "title": "Said", "artist": "Björk",
+                        "album": "Hollow Chapel", "albumId": "al-3",
+                        "cover": "al-3", "durationMs": 30_000, "playable": true }),
+            ],
+            "cursor": 0,
+            "repeat": "off",
+            "shuffle": false,
+            "playing": false,
+            "restored": true,
+            "positionMs": 8_500,
+            "durationMs": 30_000,
+        });
+        let snapshot = snapshot_of(&hello).expect("a snapshot");
+        assert!(snapshot.restored);
+        assert!(!snapshot.playing, "a record does not sound");
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].title, "Said");
+        assert_eq!(snapshot.position_ms, 8_500);
     }
 }

@@ -1287,7 +1287,63 @@ pub fn settings(state: AppState) -> impl IntoElement {
                                 )
                             }
                         },
-                    )),
+                    ))
+                    // Where the credential is kept, and how to take it away.
+                    // One quiet pill, in a section of its own: the rest of the
+                    // app never shows a credential, and this is the only place
+                    // that can forget one.
+                    .child(
+                        view()
+                            .flex_col()
+                            .pt(px(34.0))
+                            .child(
+                                view()
+                                    .h(px(1.0))
+                                    .w_full()
+                                    .bg(move || sleeve().hair),
+                            )
+                            .child(
+                                text("已保存的连接用系统的密钥库加密存放，\
+                                      不写进日志，也不进这个应用的明文文件。")
+                                    .pt_4()
+                                    .pb_3()
+                                    .text_size(px(12.0))
+                                    .text_color(move || sleeve().muted),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .on_press({
+                                        let state = state.clone();
+                                        move || state.press_clear()
+                                    })
+                                    .child(
+                                        text({
+                                            let state = state.clone();
+                                            move || {
+                                                if state.confirming_clear() {
+                                                    "再按一次清除连接"
+                                                } else {
+                                                    "清除已保存的连接"
+                                                }
+                                            }
+                                        })
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color({
+                                            let state = state.clone();
+                                            move || {
+                                                if state.confirming_clear() {
+                                                    sleeve().danger
+                                                } else {
+                                                    sleeve().muted
+                                                }
+                                            }
+                                        }),
+                                    ),
+                            ),
+                    ),
             ),
         )
 }
