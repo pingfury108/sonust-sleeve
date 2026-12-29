@@ -281,6 +281,13 @@ fn serve_connection(mut stream: TcpStream, fixture: &Fixture, audio: &[u8]) -> s
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_owned();
     let target = parts.next().unwrap_or("/").to_owned();
+    // One line per request, without the query: the endpoint asked for, and no
+    // credential (they travel in the query string). `--log` style output for
+    // whoever is watching the fixture while a phone talks to it.
+    if std::env::var_os("SLEEVE_FIXTURE_LOG").is_some() {
+        let endpoint = target.split('?').next().unwrap_or("/");
+        println!("{method} {endpoint}");
+    }
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path.to_owned(), parse_query(query)),
         None => (target.clone(), HashMap::new()),

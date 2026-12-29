@@ -63,8 +63,7 @@ pub fn App() -> impl IntoElement {
                     .flex_1()
                     .min_h_0()
                     .flex_col()
-                    .child(screen(shell.clone()))
-                    .child(chrome(shell.clone())),
+                    .child(screen(shell.clone())),
             )
     };
     app_window().id("main").content(content)
@@ -180,18 +179,6 @@ fn tabs(state: AppState) -> impl IntoElement {
         )
         .child(mini_player(state.clone()))
         .child(tab_bar(state))
-}
-
-/// The mini player and the tab bar, which show on the tabs and on an album
-/// page, and give way to the screens that cover everything.
-fn chrome(state: AppState) -> impl IntoElement {
-    let tabs_only = {
-        let state = state.clone();
-        move || state.route() == Route::Main
-    };
-    view()
-        .flex_col()
-        .child(when(tabs_only, move || tab_bar(state.clone())))
 }
 
 /// The mini player: the sleeve, the track, and the two controls that fit.

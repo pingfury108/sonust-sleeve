@@ -15,23 +15,51 @@ UI 用 **nsh 的全 Rust 方式**：组件、状态、主题都是 Rust，没有
 
 ```
 crates/
-  sleeve-core/   纯 Rust：领域模型 + 播放队列 reducer。不依赖 nsh，可单独 cargo test。
-  sleeve-ui/     nsh 全 Rust UI：主题 token、图标、组件、页面。
+  sleeve-core/    纯 Rust：领域模型、曲库快照、播放队列 reducer。不依赖 nsh。
+  sleeve-sonust/  纯 Rust：OpenSubsonic 协议（URL、认证、解析、错误类型）。
+  sleeve-store/   纯 Rust：连接配置与凭据（app 私有目录，0600）。
+  sleeve-fixture/ 测试与设备验证用的 Sonust 替身（真实 HTTP，生成 WAV/PNG）。
+  sleeve-ui/      nsh 全 Rust UI：主题 token、图标、组件、页面、播放器与媒体会话。
 theme.json       Sleeve 的明暗设计 token（nsh 读取的 shadcn 风格 cssVars）。
 nsh.json         应用清单：id top.pingfury.sleeve、根组件 App、主题与外观。
 docs/PLAN.md     完整路线 M0A–M4、架构边界、环境与验收标准。
 ```
 
-## 当前状态（M0A）
+## 当前状态（M1 进行中）
 
-已经可以运行的部分：
+代码已经能连上 Sonust 并真实播放，**真机上的登录闭环还没点通**（详见 `docs/evidence/README.md`
+的「本轮未验证的部分」）。已经具备的：
 
-- **App 外壳**：四个底部导航（听 / 曲库 / 搜索 / 下载），选中态正确；迷你播放器在播放过之后出现。
-- **听（首页）**：标题、正在播放 / 继续播放 hero（封面、标题、艺人 · 专辑、进度轨道、播放入口）、最近播放（横向封面架）、最近添加（专辑行）。
-- **曲库**：搜索入口、专辑 / 艺人 / 歌单 / 歌曲四个分组；**歌曲**分组是 10,000 条 mock 曲目的虚拟化列表（nsh `List`，只渲染视口附近的单元格并回收），**专辑**分组是 834 张专辑的两列虚拟化网格，**艺人**是真实列表。点任意一行即选中并播放，选中行的标题转为琥珀色。
-- **主题**：深色 `#0E0F11` 背景、`#F2F2F0` 文本、`#F0A63C` 琥珀，浅色模式 token 齐全。
+- **设置页**：服务器地址、用户名、API Key（推荐）或账号密码（`t`/`s` 盐值 token）、
+  「测试连接」与「保存并连接」。凭据写在 app 私有目录的 `connection.json`（0600），
+  不进日志、不进仓库、不上主界面。
+- **真实曲库**：`search3` 拉全库（歌曲 / 专辑 / 艺人）+ `getAlbumList2` 拉最近添加与最近播放；
+  「听」页有继续播放 hero（真实进度）、最近播放架、最近添加行；「曲库」页是虚拟化的
+  歌曲列表与两列专辑网格；「搜索」页输入关键字走 `search3`；专辑页有播放 / 随机播放与曲目表。
+- **真实播放**：nsh 的 `audio_player` 流式播放（Android 上是 `android.media.MediaPlayer`），
+  一个音轨一个播放器，进度来自解码器的真实事件（约 250ms 一次）。
+- **正在播放页**：封面、标题、可点按定位的进度轨道、退出 / 上一首 / 播放暂停 / 下一首 /
+  随机 / 循环（三态：关 → 全部 → 单曲）、队列页，迷你播放器带一条进度线。
+- **队列规则**：仍由 `sleeve-core` 的 reducer 独占——上一首 / 下一首 / 随机 / 循环 /
+  队列两端 / 不可播放跳过都在那里，并有单元测试；UI 只执行 reducer 的决定。
+- **系统媒体控制**：通过 nsh 的 `media_session` 注册（Android 上是 `MediaSession` +
+  `MediaStyle` 通知），播放 / 暂停 / 停止键会回到同一个队列。
 
-不在 M0A 里：正在播放页、歌词、队列页、下载、设置；以及任何网络、凭据或真实音频。见 [docs/PLAN.md](docs/PLAN.md)。
+还没做的（见 `docs/PLAN.md`）：歌词、收藏、下载与离线、歌单、后台播放的长期驻留
+（nsh 0.11.1 没有前台播放服务，Media3 也不在其 Android 运行时里）。
+
+### 连一个本地 Sonust（不用真实凭据）
+
+仓库自带 `crates/sleeve-fixture`：一个说 OpenSubsonic 的本地替身，音频和封面都是生成的。
+
+```sh
+cargo build --release -p sleeve-fixture
+SLEEVE_FIXTURE_LOG=1 ./target/release/sleeve-fixture --bind 127.0.0.1:4533 &
+adb reverse tcp:4533 tcp:4533          # 手机通过数据线访问构建机的 4533
+```
+
+在 Sleeve 的设置页填 `http://127.0.0.1:4533`、用户名 `admin`、API Key `fixture-api-key`
+（fixture 的默认值），点「测试连接」→「连接正常」，再点「保存并连接」。
 
 ## 环境
 
