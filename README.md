@@ -2,7 +2,7 @@
 
 > 安静地播放自己的唱片。
 
-Sleeve 是 [Sonust](https://github.com/pingfury108) 音乐服务的客户端。它把唱片封面当作主角：3 pt 圆角、发丝线、没有卡片的版面，深色为默认，浅色模式跟随系统。
+Sleeve 是 [Sonust](https://github.com/pingfury108/sonust) 音乐服务的客户端。它把唱片封面当作主角：3 pt 圆角、发丝线、没有卡片的版面，深色为默认，浅色模式跟随系统。
 
 Sonust 是服务端，本仓库只包含客户端。当前状态是 **M0A：可运行的竖切**，用 mock 数据，不连真实服务、不需要凭据。
 
