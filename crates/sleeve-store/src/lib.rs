@@ -388,7 +388,10 @@ mod tests {
     fn a_phone_connected_before_the_vault_has_its_record_migrated() {
         let resolution = resolve(None, Some(connection())).expect("a connection");
         assert_eq!(resolution.connection, connection());
-        assert!(resolution.write_vault, "the file's record moves into the vault");
+        assert!(
+            resolution.write_vault,
+            "the file's record moves into the vault"
+        );
         assert!(resolution.clear_file, "and the plaintext file is deleted");
     }
 

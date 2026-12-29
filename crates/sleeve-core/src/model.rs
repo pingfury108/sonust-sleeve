@@ -19,6 +19,10 @@ pub struct AlbumId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ArtistId(pub String);
 
+/// Identifier of a playlist.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct PlaylistId(pub String);
+
 macro_rules! id {
     ($name:ident) => {
         impl $name {
@@ -61,6 +65,7 @@ macro_rules! id {
 id!(TrackId);
 id!(AlbumId);
 id!(ArtistId);
+id!(PlaylistId);
 
 /// One track of the library.
 #[derive(Debug, Clone, PartialEq, Eq)]

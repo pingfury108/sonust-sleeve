@@ -46,6 +46,18 @@ pub enum Icon {
     Check,
     /// Something is wrong, quietly.
     Warning,
+    /// A star, not filled: a track the listener has not starred.
+    Star,
+    /// A star, filled: a track the listener starred.
+    StarFilled,
+    /// A plus: add to the queue.
+    Plus,
+    /// A cross: take out of a list.
+    Close,
+    /// An arrow up to a line: play this next.
+    PlayNext,
+    /// A bin: delete a playlist.
+    Trash,
 }
 
 impl Icon {
@@ -102,6 +114,24 @@ impl Icon {
             }
             Self::Warning => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5.5l7.5 13H4.5z"/><path d="M12 10v4.2M12 16.6v.2"/></svg>"##
+            }
+            Self::Star => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.4l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.6-4.8 2.6.9-5.4-3.9-3.8 5.4-.8z"/></svg>"##
+            }
+            Self::StarFilled => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.4l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.6-4.8 2.6.9-5.4-3.9-3.8 5.4-.8z"/></svg>"##
+            }
+            Self::Plus => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5.5v13M5.5 12h13"/></svg>"##
+            }
+            Self::Close => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>"##
+            }
+            Self::PlayNext => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14"/><path d="M12 20V9.5M7.6 13.9L12 9.5l4.4 4.4"/></svg>"##
+            }
+            Self::Trash => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M9.5 7V5.2h5V7M7 7l.9 12.1h8.2L17 7M10.3 10.5v5.6M13.7 10.5v5.6"/></svg>"##
             }
         }
     }

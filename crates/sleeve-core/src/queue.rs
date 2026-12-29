@@ -64,6 +64,23 @@ impl Advance {
     }
 }
 
+/// What editing the queue did: the screen needs to tell "nothing moved" from
+/// "the order changed" from "the track changed" and from "there is nothing
+/// left", because each one is a different thing to tell the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edited {
+    /// Nothing moved: the same track, the same order.
+    Unchanged,
+    /// The play order changed; the track playing did not.
+    Reordered,
+    /// Playback is on this track now.
+    Started(TrackId),
+    /// The queue ran out: playback stopped on the last playable row.
+    Ended,
+    /// Nothing is left in the queue.
+    Empty,
+}
+
 /// A playback queue: the tracks, the order they play in, and where playback
 /// is.
 #[derive(Debug, Clone, PartialEq)]
@@ -340,6 +357,140 @@ impl Queue {
         })
     }
 
+    /// Takes the row at `index` of [`Queue::tracks`] out of the queue.
+    ///
+    /// The queue's rules hold for an edit too: the cursor never rests on a row
+    /// that cannot play, and taking the playing row out moves playback to the
+    /// row that followed it — or ends the queue when there is none and repeat
+    /// is off.
+    pub fn remove(&mut self, index: usize) -> Edited {
+        let Some(position) = self.position_of(index) else {
+            return Edited::Unchanged;
+        };
+        let was_current = position == self.cursor;
+        self.tracks.remove(index);
+        self.order.remove(position);
+        for slot in &mut self.order {
+            if *slot > index {
+                *slot -= 1;
+            }
+        }
+        if self.tracks.is_empty() {
+            self.cursor = 0;
+            self.playing = false;
+            return Edited::Empty;
+        }
+        if !was_current {
+            // The row playing is still there: where the cursor is in the play
+            // order moved only if the row taken out was before it.
+            if position < self.cursor {
+                self.cursor -= 1;
+            }
+            if self.playing && !self.playable_at(self.cursor) {
+                // The row under the cursor cannot play (the host may have moved
+                // it there): step over it the way the queue always does.
+                return match self.step_forward().or_else(|| {
+                    (self.repeat == Repeat::All)
+                        .then(|| self.first_playable())
+                        .flatten()
+                }) {
+                    Some(next) => match self.start(next) {
+                        Advance::Started(id) => Edited::Started(id),
+                        _ => Edited::Ended,
+                    },
+                    None => {
+                        self.playing = false;
+                        Edited::Ended
+                    }
+                };
+            }
+            return Edited::Unchanged;
+        }
+        // The playing row was the one taken out: the row that followed it is
+        // under the cursor now.
+        let next = self
+            .order
+            .get(position)
+            .map(|_| position)
+            .filter(|at| self.playable_at(*at))
+            .or_else(|| self.find_forward(position))
+            .or_else(|| {
+                (self.repeat == Repeat::All)
+                    .then(|| self.first_playable())
+                    .flatten()
+            });
+        match next {
+            Some(at) => match self.start(at) {
+                Advance::Started(id) => Edited::Started(id),
+                _ => Edited::Ended,
+            },
+            None => {
+                // Nothing playable follows: the queue stops, and the cursor
+                // stays on the last row that could have played.
+                self.cursor = self
+                    .last_playable()
+                    .or_else(|| self.first_playable())
+                    .unwrap_or(0);
+                self.playing = false;
+                Edited::Ended
+            }
+        }
+    }
+
+    /// Empties the queue.
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+        self.order.clear();
+        self.cursor = 0;
+        self.playing = false;
+        self.shuffle = false;
+    }
+
+    /// Puts the row at `index` of [`Queue::tracks`] right after the track
+    /// playing now, so it is the next one.
+    ///
+    /// Moving the row that is already next, or the one playing, changes
+    /// nothing: the play order is a permutation and this is where it would
+    /// put the row anyway.
+    pub fn play_next(&mut self, index: usize) -> Edited {
+        let Some(from) = self.position_of(index) else {
+            return Edited::Unchanged;
+        };
+        if from == self.cursor || Some(from) == self.next_position() {
+            return Edited::Unchanged;
+        }
+        self.order.remove(from);
+        if from < self.cursor {
+            self.cursor -= 1;
+        }
+        let at = (self.cursor + 1).min(self.order.len());
+        self.order.insert(at, index);
+        Edited::Reordered
+    }
+
+    /// Where the row after the cursor is in the play order, when there is one.
+    fn next_position(&self) -> Option<usize> {
+        (self.cursor + 1 < self.order.len()).then_some(self.cursor + 1)
+    }
+
+    /// Adds `track` at the end of the play order, and says where in
+    /// [`Queue::tracks`] it landed.
+    ///
+    /// The track is not selected: a queue that was not playing stays stopped.
+    pub fn enqueue(&mut self, track: Track) -> usize {
+        let index = self.tracks.len();
+        self.tracks.push(track);
+        self.order.push(index);
+        index
+    }
+
+    /// Adds `track` at the end of the play order, saying so the way the other
+    /// edits do.
+    pub fn add(&mut self, track: Track) -> Edited {
+        self.enqueue(track);
+        Edited::Reordered
+    }
+
     /// Moves the cursor to `position` of the play order **without** applying
     /// the queue's own rules, and says whether it moved.
     ///
@@ -503,6 +654,15 @@ mod tests {
 
     fn ids(queue: &Queue) -> Vec<String> {
         queue.tracks().iter().map(|t| t.id.0.clone()).collect()
+    }
+
+    /// The tracks in the order they will play, as ids.
+    fn order_ids(queue: &Queue) -> Vec<String> {
+        queue
+            .order()
+            .iter()
+            .map(|index| queue.tracks()[*index].id.0.clone())
+            .collect()
     }
 
     fn playing(queue: &Queue) -> Option<u32> {
@@ -785,5 +945,179 @@ mod tests {
         };
         assert_eq!(track.mark(), "封");
         assert_eq!(ids(&Queue::new(vec![track])), vec!["tr-0".to_owned()]);
+    }
+
+    #[test]
+    fn removing_another_row_leaves_the_playing_track_where_it_was() {
+        let mut queue = Queue::new((0..4).map(|i| track(i, true)).collect());
+        queue.play_index(2);
+
+        // A row behind the cursor: nothing about playback changes.
+        assert_eq!(queue.remove(0), Edited::Unchanged);
+        assert_eq!(ids(&queue), vec!["tr-1", "tr-2", "tr-3"]);
+        assert_eq!(playing(&queue), Some(2));
+        assert!(queue.playing());
+
+        // A row after it: same track, same state.
+        assert_eq!(queue.remove(2), Edited::Unchanged);
+        assert_eq!(ids(&queue), vec!["tr-1", "tr-2"]);
+        assert_eq!(playing(&queue), Some(2));
+
+        // The row taken out twice is not there to take out again.
+        assert_eq!(queue.remove(9), Edited::Unchanged);
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn removing_the_playing_row_moves_on_to_the_one_that_followed() {
+        let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
+        queue.play_index(1);
+        assert_eq!(queue.remove(1), Edited::Started(id(2)));
+        assert_eq!(playing(&queue), Some(2));
+        assert!(queue.playing());
+        assert_eq!(queue.len(), 2);
+
+        // The last row went: the queue ends, stopped on what is left.
+        assert_eq!(queue.remove(1), Edited::Ended);
+        assert!(!queue.playing());
+        assert_eq!(ids(&queue), vec!["tr-0"]);
+        assert_eq!(playing(&queue), Some(0));
+
+        // And the one before it: nothing playable is left at all.
+        assert_eq!(queue.remove(0), Edited::Empty);
+        assert!(queue.is_empty());
+        assert_eq!(queue.current(), None);
+        assert!(!queue.playing());
+    }
+
+    #[test]
+    fn removing_the_playing_row_steps_over_a_row_that_cannot_play() {
+        let mut queue = Queue::new(vec![
+            track(0, true),
+            track(1, true),
+            track(2, false),
+            track(3, true),
+        ]);
+        queue.play_index(1);
+        assert_eq!(queue.remove(1), Edited::Started(id(3)), "tr-2 cannot play");
+        assert_eq!(playing(&queue), Some(3));
+    }
+
+    #[test]
+    fn removing_the_playing_row_wraps_only_with_repeat_all() {
+        let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
+        queue.play_index(2);
+        assert_eq!(queue.remove(2), Edited::Ended, "repeat is off");
+        assert!(!queue.playing());
+
+        let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
+        queue.set_repeat(Repeat::All);
+        queue.play_index(0);
+        assert_eq!(queue.remove(0), Edited::Started(id(1)));
+        // And the end of a wrapped queue comes back to the start.
+        let mut queue = Queue::new((0..2).map(|i| track(i, true)).collect());
+        queue.set_repeat(Repeat::All);
+        queue.play_index(1);
+        assert_eq!(queue.remove(1), Edited::Started(id(0)));
+    }
+
+    #[test]
+    fn clearing_empties_the_queue_and_stops_it() {
+        let mut queue = Queue::new((0..3).map(|i| track(i, true)).collect());
+        queue.play_index(1);
+        queue.set_repeat(Repeat::All);
+        queue.set_shuffle(true);
+        queue.clear();
+
+        assert!(queue.is_empty());
+        assert!(!queue.playing());
+        assert_eq!(queue.current(), None);
+        assert_eq!(queue.cursor(), 0);
+        assert_eq!(queue.repeat(), Repeat::All, "the mode is not the queue");
+        assert!(!queue.shuffle(), "nothing left to shuffle");
+        assert_eq!(queue.resume(), Advance::Stopped);
+    }
+
+    #[test]
+    fn playing_a_row_next_moves_it_right_after_the_playing_one() {
+        let mut queue = Queue::new((0..4).map(|i| track(i, true)).collect());
+        queue.play_index(0);
+        assert_eq!(queue.play_next(3), Edited::Reordered);
+        assert_eq!(
+            order_ids(&queue),
+            vec!["tr-0", "tr-3", "tr-1", "tr-2"],
+            "tr-3 is next"
+        );
+        assert_eq!(playing(&queue), Some(0), "the track playing did not change");
+
+        // The very next track does not move, and neither does the playing row.
+        let before = order_ids(&queue);
+        assert_eq!(queue.play_next(3), Edited::Unchanged);
+        assert_eq!(queue.play_next(0), Edited::Unchanged);
+        assert_eq!(order_ids(&queue), before);
+    }
+
+    #[test]
+    fn playing_a_row_next_from_behind_the_cursor_keeps_the_track_playing() {
+        let mut queue = Queue::new((0..4).map(|i| track(i, true)).collect());
+        queue.play_index(2);
+        assert_eq!(queue.play_next(0), Edited::Reordered);
+        assert_eq!(order_ids(&queue), vec!["tr-1", "tr-2", "tr-0", "tr-3"]);
+        assert_eq!(playing(&queue), Some(2));
+        assert_eq!(
+            queue.next(),
+            Advance::Started(id(0)),
+            "and it is the next one"
+        );
+    }
+
+    #[test]
+    fn a_track_added_to_the_queue_comes_last_and_plays_in_turn() {
+        let mut queue = Queue::new(vec![track(0, true), track(1, true)]);
+        queue.play_index(0);
+        let at = queue.enqueue(track(2, true));
+        assert_eq!(at, 2);
+        assert_eq!(ids(&queue), vec!["tr-0", "tr-1", "tr-2"]);
+        assert_eq!(playing(&queue), Some(0));
+
+        assert_eq!(queue.next(), Advance::Started(id(1)));
+        assert_eq!(queue.next(), Advance::Started(id(2)));
+        assert_eq!(queue.next(), Advance::Ended);
+    }
+
+    #[test]
+    fn a_track_added_to_an_empty_queue_does_not_start_it() {
+        let mut queue = Queue::new(Vec::new());
+        let at = queue.enqueue(track(0, true));
+        assert_eq!(at, 0);
+        assert_eq!(playing(&queue), Some(0));
+        assert!(!queue.playing(), "added is not played");
+        assert_eq!(queue.resume(), Advance::Started(id(0)));
+    }
+
+    #[test]
+    fn an_added_track_that_cannot_play_is_stepped_over_like_any_other() {
+        let mut queue = Queue::new(vec![track(0, true)]);
+        queue.play_index(0);
+        queue.enqueue(track(1, false));
+        queue.enqueue(track(2, true));
+        assert_eq!(queue.next(), Advance::Started(id(2)));
+    }
+
+    #[test]
+    fn editing_a_shuffled_queue_keeps_every_row_exactly_once() {
+        let mut queue = Queue::new((0..6).map(|i| track(i, true)).collect()).with_seed(11);
+        queue.play_index(2);
+        queue.set_shuffle(true);
+        let playing_now = playing(&queue);
+        queue.remove(4);
+        queue.play_next(1);
+        queue.enqueue(track(9, true));
+
+        let mut order = queue.order().to_vec();
+        order.sort_unstable();
+        assert_eq!(order, (0..queue.len()).collect::<Vec<_>>());
+        assert_eq!(playing(&queue), playing_now, "the same row plays on");
+        assert_eq!(queue.len(), 6);
     }
 }

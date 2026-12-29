@@ -35,6 +35,7 @@ pub fn library() -> Library {
         artists,
         recent,
         newest,
+        ..Library::empty()
     }
 }
 

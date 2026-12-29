@@ -21,6 +21,7 @@ pub mod media;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::Mutex;
 
 // The tests read a whole answer off a socket of their own.
 #[cfg(test)]
@@ -98,12 +99,41 @@ impl FixtureTrack {
     }
 }
 
+/// One playlist of the fixture's, as the server keeps it: a name and the
+/// tracks in it, in order.
+#[derive(Debug, Clone)]
+pub struct FixturePlaylist {
+    pub id: String,
+    pub name: String,
+    /// Track ids (`tr-12`), in the playlist's order.
+    pub songs: Vec<String>,
+    pub owner: String,
+}
+
+/// One play the fixture was told about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scrobble {
+    /// The track's id.
+    pub song: String,
+    /// When the client says the play started, in seconds since the Unix epoch.
+    pub at: u64,
+}
+
 /// The fixture's whole library.
 #[derive(Debug, Clone)]
 pub struct Fixture {
     pub config: Config,
     pub albums: Vec<FixtureAlbum>,
     pub tracks: Vec<FixtureTrack>,
+    /// The tracks starred so far, in the order they were starred.
+    pub starred: Arc<Mutex<Vec<String>>>,
+    /// The playlists, as `createPlaylist` and friends leave them.
+    pub playlists: Arc<Mutex<Vec<FixturePlaylist>>>,
+    /// Every play the fixture was told about, in the order it heard them.
+    pub scrobbles: Arc<Mutex<Vec<Scrobble>>>,
+    /// How many playlists were made since the server started, so ids do not
+    /// repeat after one is deleted.
+    created: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Fixture {
@@ -145,8 +175,45 @@ impl Fixture {
             config,
             albums,
             tracks,
+            starred: Arc::new(Mutex::new(Vec::new())),
+            playlists: Arc::new(Mutex::new(seed_playlists())),
+            scrobbles: Arc::new(Mutex::new(Vec::new())),
+            created: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
+
+    /// Counts a playlist the client made, and says which number it is.
+    fn note_playlist_created(&self) -> u32 {
+        self.created
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+}
+
+/// Two playlists to start with, so a fresh fixture has something to open.
+///
+/// A real server has whatever the listener made; these are made of the
+/// generated library's own tracks, so their covers and durations are real.
+fn seed_playlists() -> Vec<FixturePlaylist> {
+    vec![
+        FixturePlaylist {
+            id: "pl-1".to_owned(),
+            name: "夜里的歌".to_owned(),
+            songs: vec!["tr-1".to_owned(), "tr-4".to_owned(), "tr-9".to_owned()],
+            owner: "admin".to_owned(),
+        },
+        FixturePlaylist {
+            id: "pl-2".to_owned(),
+            name: "跑起来".to_owned(),
+            songs: vec![
+                "tr-2".to_owned(),
+                "tr-5".to_owned(),
+                "tr-7".to_owned(),
+                "tr-11".to_owned(),
+            ],
+            owner: "admin".to_owned(),
+        },
+    ]
 }
 
 /// A running fixture server.
@@ -446,8 +513,321 @@ fn rest(path: &str, query: &HashMap<String, String>, fixture: &Fixture) -> Respo
         "getSong" => song_endpoint(query, fixture),
         "getCoverArt" => cover_endpoint(query, fixture),
         "getLicense" => Response::ok(json!({ "license": { "valid": true } })),
+        // The M2 endpoints: stars, playlists, lyrics and play counts.
+        "star" | "unstar" => star_endpoint(endpoint, query, fixture),
+        "getStarred2" => starred_endpoint(query, fixture),
+        "getPlaylists" => playlists_endpoint(query, fixture),
+        "getPlaylist" => playlist_endpoint(query, fixture),
+        "createPlaylist" => create_playlist_endpoint(query, fixture),
+        "updatePlaylist" => update_playlist_endpoint(query, fixture),
+        "deletePlaylist" => delete_playlist_endpoint(query, fixture),
+        "getLyricsBySongId" => lyrics_by_song_id_endpoint(query, fixture),
+        "getLyrics" => lyrics_endpoint(query, fixture),
+        "scrobble" => scrobble_endpoint(query, fixture),
         _ => Response::failed(70, "unknown endpoint"),
     }
+}
+
+/// `star` / `unstar`: the fixture keeps the stars it is given, in memory.
+fn star_endpoint(endpoint: &str, query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let Some(ids) = query.get("id").or_else(|| query.get("albumId")) else {
+        return Response::failed(10, "required parameter is missing");
+    };
+    for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        if !fixture.tracks.iter().any(|track| track.sonust_id() == id) {
+            return Response::failed(70, "song not found");
+        }
+    }
+    let star = endpoint == "star";
+    let mut starred = fixture.starred.lock().unwrap_or_else(|e| e.into_inner());
+    for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        starred.retain(|track| track != id);
+        if star {
+            starred.push(id.to_owned());
+        }
+    }
+    Response::ok(json!({}))
+}
+
+/// `getStarred2`: the tracks starred so far, newest last.
+fn starred_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let _ = query;
+    let ids = fixture
+        .starred
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let songs: Vec<Value> = ids
+        .iter()
+        .filter_map(|id| fixture.tracks.iter().find(|t| &t.sonust_id() == id))
+        .map(|track| song_json(track, fixture))
+        .collect();
+    Response::ok(json!({ "starred2": { "song": songs } }))
+}
+
+/// The fixture's playlists are in memory too: a restart is a fresh server.
+fn playlists_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let _ = query;
+    let playlists = fixture
+        .playlists
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let list: Vec<Value> = playlists
+        .iter()
+        .map(|playlist| playlist_json(playlist, fixture))
+        .collect();
+    Response::ok(json!({ "playlists": { "playlist": list } }))
+}
+
+fn playlist_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let Some(id) = query.get("id") else {
+        return Response::failed(10, "missing id");
+    };
+    let playlists = fixture.playlists.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(playlist) = playlists.iter().find(|p| &p.id == id) else {
+        return Response::failed(70, "playlist not found");
+    };
+    let entries: Vec<Value> = playlist
+        .songs
+        .iter()
+        .filter_map(|song| fixture.tracks.iter().find(|t| &t.sonust_id() == song))
+        .map(|track| song_json(track, fixture))
+        .collect();
+    let mut value = playlist_json(playlist, fixture);
+    value["entry"] = Value::Array(entries);
+    Response::ok(json!({ "playlist": value }))
+}
+
+fn create_playlist_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let name = query
+        .get("name")
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Response::failed(10, "a playlist needs a name");
+    }
+    let songs: Vec<String> = query
+        .get("songId")
+        .map(|ids| {
+            ids.split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(missing) = songs
+        .iter()
+        .find(|id| !fixture.tracks.iter().any(|t| &t.sonust_id() == *id))
+    {
+        let _ = missing;
+        return Response::failed(70, "song not found");
+    }
+    let mut playlists = fixture.playlists.lock().unwrap_or_else(|e| e.into_inner());
+    let id = format!("pl-{}", 100 + fixture.note_playlist_created());
+    playlists.push(FixturePlaylist {
+        id,
+        name,
+        songs,
+        owner: fixture.config.user.clone(),
+    });
+    Response::ok(json!({}))
+}
+
+fn update_playlist_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let Some(id) = query.get("playlistId") else {
+        return Response::failed(10, "missing playlistId");
+    };
+    let mut playlists = fixture.playlists.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(playlist) = playlists.iter_mut().find(|p| &p.id == id) else {
+        return Response::failed(70, "playlist not found");
+    };
+    // Removals are indices into the playlist as it is now; they go first so a
+    // request that removes one track and adds another is not off by one.
+    if let Some(indices) = query.get("songIndexToRemove") {
+        let mut positions: Vec<usize> = indices
+            .split(',')
+            .filter_map(|index| index.trim().parse::<usize>().ok())
+            .collect();
+        positions.sort_unstable();
+        positions.reverse();
+        for position in positions {
+            if position < playlist.songs.len() {
+                playlist.songs.remove(position);
+            }
+        }
+    }
+    if let Some(ids) = query.get("songIdToAdd") {
+        if let Some(missing) = ids
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .find(|id| !fixture.tracks.iter().any(|t| &t.sonust_id() == *id))
+        {
+            let _ = missing;
+            return Response::failed(70, "song not found");
+        }
+        for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            playlist.songs.push(id.to_owned());
+        }
+    }
+    if let Some(name) = query
+        .get("name")
+        .map(|name| name.trim())
+        .filter(|n| !n.is_empty())
+    {
+        playlist.name = name.to_owned();
+    }
+    Response::ok(json!({}))
+}
+
+fn delete_playlist_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let Some(id) = query.get("id") else {
+        return Response::failed(10, "missing id");
+    };
+    let mut playlists = fixture.playlists.lock().unwrap_or_else(|e| e.into_inner());
+    let before = playlists.len();
+    playlists.retain(|playlist| &playlist.id != id);
+    if playlists.len() == before {
+        return Response::failed(70, "playlist not found");
+    }
+    Response::ok(json!({}))
+}
+
+fn playlist_json(playlist: &FixturePlaylist, fixture: &Fixture) -> Value {
+    let first_cover = playlist
+        .songs
+        .iter()
+        .filter_map(|id| fixture.tracks.iter().find(|t| &t.sonust_id() == id))
+        .filter_map(|track| fixture.albums.iter().find(|a| a.id == track.album))
+        .find(|album| !album.coverless)
+        .map(|album| Value::String(album.sonust_id()));
+    let mut value = json!({
+        "id": playlist.id,
+        "name": playlist.name,
+        "songCount": playlist.songs.len(),
+        "owner": playlist.owner,
+        "public": false,
+        "created": "2024-01-01T00:00:00Z",
+    });
+    if let Some(cover) = first_cover {
+        value["coverArt"] = cover;
+    }
+    value
+}
+
+/// `getLyricsBySongId`: structured lyrics, timed for some tracks and plain for
+/// others, so a client has to handle both.
+///
+/// The pattern is by track number, so it is the same on every run: every
+/// fourth track is timed, the next one is plain, and the rest have no lyrics
+/// at all — a server that has none for a song answers with an empty list.
+fn lyrics_by_song_id_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let Some(id) = query.get("id") else {
+        return Response::failed(10, "missing id");
+    };
+    let Some(track) = fixture.tracks.iter().find(|t| &t.sonust_id() == id) else {
+        return Response::failed(70, "song not found");
+    };
+    let album = fixture.albums.iter().find(|a| a.id == track.album);
+    let display_title = track.title.clone();
+    let display_artist = album.map(|a| a.artist.clone()).unwrap_or_default();
+    let secs = fixture.config.audio_secs;
+
+    let sheet = match track.id % 4 {
+        0 => {
+            // Timed: a line every few seconds, the first one a little in.
+            let lines: Vec<Value> = (0..4)
+                .map(|index| {
+                    json!({
+                        "start": (index as u32 * secs / 5 + 2) * 1000,
+                        "value": format!("{} · 第{}行", track.title, index + 1),
+                    })
+                })
+                .collect();
+            json!({
+                "displayArtist": display_artist,
+                "displayTitle": display_title,
+                "lang": "zho",
+                "synced": true,
+                "line": lines,
+            })
+        }
+        1 => {
+            let lines: Vec<Value> = (0..3)
+                .map(|index| json!({ "value": format!("{} · 纯文本第{}行", track.title, index + 1) }))
+                .collect();
+            json!({
+                "displayArtist": display_artist,
+                "displayTitle": display_title,
+                "lang": "zho",
+                "synced": false,
+                "line": lines,
+            })
+        }
+        _ => {
+            // No lyrics for this song: the list is there and empty.
+            return Response::ok(json!({ "lyricsList": { "structuredLyrics": [] } }));
+        }
+    };
+    Response::ok(json!({ "lyricsList": { "structuredLyrics": [sheet] } }))
+}
+
+/// `getLyrics`: the older plain-text endpoint, by artist and title.
+fn lyrics_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let title = query.get("title").map(|t| t.trim()).unwrap_or_default();
+    let Some(track) = fixture
+        .tracks
+        .iter()
+        .find(|t| t.title.eq_ignore_ascii_case(title))
+    else {
+        // A server with nothing for this song answers ok with no `lyrics` at
+        // all, which is how a client learns there is nothing to show.
+        return Response::ok(json!({}));
+    };
+    let album = fixture.albums.iter().find(|a| a.id == track.album);
+    Response::ok(json!({
+        "lyrics": {
+            "artist": album.map(|a| a.artist.clone()).unwrap_or_default(),
+            "title": track.title,
+            "value": format!("{} · 纯文本\n第二行", track.title),
+        }
+    }))
+}
+
+/// `scrobble`: the fixture counts the plays it is told about and keeps them
+/// for whoever asks (the tests, and `SLEEVE_FIXTURE_LOG` on a device check).
+fn scrobble_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Response {
+    let Some(id) = query.get("id") else {
+        return Response::failed(10, "missing id");
+    };
+    let time = query
+        .get("time")
+        .and_then(|time| time.parse::<u64>().ok())
+        .unwrap_or(0);
+    let submission = query.get("submission").map(String::as_str) != Some("false");
+    for song in id.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        if !fixture.tracks.iter().any(|t| t.sonust_id() == song) {
+            return Response::failed(70, "song not found");
+        }
+        if submission {
+            fixture
+                .scrobbles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Scrobble {
+                    song: song.to_owned(),
+                    at: time,
+                });
+        }
+    }
+    if std::env::var_os("SLEEVE_FIXTURE_LOG").is_some() {
+        // A play is not a credential: the id and the time are what makes the
+        // device evidence readable.
+        println!("scrobble: {id} at {time} (submission={submission})");
+    }
+    Response::ok(json!({}))
 }
 
 /// The credentials, checked the way Sonust checks them.

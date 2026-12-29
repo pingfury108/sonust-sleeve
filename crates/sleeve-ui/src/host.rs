@@ -50,12 +50,9 @@ pub const VAULT_PROTOCOL: i64 = 1;
 /// one. `None` where there is no host (the plain nsh runtime, a desktop), or
 /// where the host could not open the record.
 pub async fn vault_load(key: &str) -> Option<String> {
-    let answer = host_call(
-        "vault.load",
-        json!({ "v": VAULT_PROTOCOL, "key": key }),
-    )
-    .await
-    .ok()?;
+    let answer = host_call("vault.load", json!({ "v": VAULT_PROTOCOL, "key": key }))
+        .await
+        .ok()?;
     if answer.get("v").and_then(JsonValue::as_i64).unwrap_or(0) != VAULT_PROTOCOL {
         return None;
     }
@@ -79,12 +76,9 @@ pub async fn vault_save(key: &str, value: &str) -> bool {
 
 /// Forgets the value under `key`.
 pub async fn vault_clear(key: &str) -> bool {
-    let answer = host_call(
-        "vault.clear",
-        json!({ "v": VAULT_PROTOCOL, "key": key }),
-    )
-    .await
-    .ok();
+    let answer = host_call("vault.clear", json!({ "v": VAULT_PROTOCOL, "key": key }))
+        .await
+        .ok();
     kept(answer.as_ref())
 }
 

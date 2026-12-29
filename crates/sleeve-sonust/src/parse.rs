@@ -10,7 +10,10 @@
 //!   no way to say so. [`objects`] takes either shape.
 
 use serde_json::{Map, Value};
-use sleeve_core::{Album, AlbumDetail, AlbumId, Artist, ArtistId, SearchResults, Track, TrackId};
+use sleeve_core::{
+    Album, AlbumDetail, AlbumId, Artist, ArtistId, LyricLine, Lyrics, Playlist, PlaylistDetail,
+    PlaylistId, SearchResults, Track, TrackId,
+};
 
 use crate::error::{Kind, SonustError};
 
@@ -127,6 +130,153 @@ pub fn song(body: &str) -> Result<Track, SonustError> {
         .get("song")
         .ok_or_else(|| SonustError::new(Kind::Missing, "no song"))?;
     track_of(value)
+}
+
+/// A response that says nothing but ok: `star`, `unstar`, `scrobble`,
+/// `deletePlaylist`.
+pub fn ok(body: &str) -> Result<(), SonustError> {
+    envelope(body).map(|_| ())
+}
+
+/// `getStarred2`: the tracks the user starred.
+pub fn starred(body: &str) -> Result<Vec<Track>, SonustError> {
+    let response = envelope(body)?;
+    let list = response.get("starred2").or_else(|| response.get("starred"));
+    Ok(objects(list.and_then(|list| list.get("song")))
+        .into_iter()
+        .filter_map(|value| track_of(value).ok())
+        .collect())
+}
+
+/// `getPlaylists`: the playlists the user made, without their tracks.
+pub fn playlists(body: &str) -> Result<Vec<Playlist>, SonustError> {
+    let response = envelope(body)?;
+    let list = response.get("playlists");
+    Ok(objects(list.and_then(|list| list.get("playlist")))
+        .into_iter()
+        .filter_map(|value| playlist_of(value).ok())
+        .collect())
+}
+
+/// `getPlaylist`: one playlist with its tracks, in its own order.
+pub fn playlist(body: &str) -> Result<PlaylistDetail, SonustError> {
+    let response = envelope(body)?;
+    let value = response
+        .get("playlist")
+        .ok_or_else(|| SonustError::new(Kind::Missing, "no playlist"))?;
+    let playlist = playlist_of(value)?;
+    Ok(PlaylistDetail {
+        playlist,
+        tracks: objects(value.get("entry"))
+            .into_iter()
+            .filter_map(|entry| track_of(entry).ok())
+            .collect(),
+    })
+}
+
+fn playlist_of(value: &Value) -> Result<Playlist, SonustError> {
+    let id = text(value, "id").unwrap_or_default();
+    if id.is_empty() {
+        return Err(SonustError::new(Kind::Missing, "playlist without an id"));
+    }
+    Ok(Playlist {
+        id: PlaylistId::new(id),
+        name: text(value, "name").unwrap_or_default(),
+        song_count: number(value, "songCount").unwrap_or(0) as u32,
+        cover_id: text(value, "coverArt"),
+        owner: text(value, "owner").unwrap_or_default(),
+    })
+}
+
+/// `getLyricsBySongId`: the lyric sheets the server holds for a track.
+///
+/// The OpenSubsonic shape is `lyricsList.structuredLyrics`: a list of sheets,
+/// each with `line` entries of `value` and — when it is timed — `start` in
+/// milliseconds. A server may send more than one (a translation, a different
+/// language); the first timed sheet is the one to sing along to, and a sheet
+/// with no times at all is kept as plain text that never claims to know which
+/// line is playing.
+pub fn lyrics_by_song_id(body: &str) -> Result<Lyrics, SonustError> {
+    let response = envelope(body)?;
+    let sheets = objects(
+        response
+            .get("lyricsList")
+            .and_then(|list| list.get("structuredLyrics")),
+    );
+    let mut plain: Option<Lyrics> = None;
+    for sheet in sheets {
+        let lines: Vec<LyricLine> = objects(sheet.get("line"))
+            .into_iter()
+            .map(|line| LyricLine {
+                at_ms: number(line, "start")
+                    .filter(|start| *start >= 0)
+                    .map(|start| start as u64),
+                text: text(line, "value").unwrap_or_default(),
+            })
+            .collect();
+        if lines.is_empty() {
+            // A sheet may still carry its words as one block of text.
+            let block = text(sheet, "value").unwrap_or_default();
+            if block.trim().is_empty() {
+                continue;
+            }
+            let sheet = Lyrics {
+                lines: block
+                    .lines()
+                    .map(|line| LyricLine {
+                        at_ms: None,
+                        text: line.to_owned(),
+                    })
+                    .collect(),
+                display_artist: text(sheet, "displayArtist").unwrap_or_default(),
+                display_title: text(sheet, "displayTitle").unwrap_or_default(),
+                lang: text(sheet, "lang").unwrap_or_default(),
+            };
+            if sheet.synced() {
+                return Ok(sheet);
+            }
+            plain.get_or_insert(sheet);
+            continue;
+        }
+        let sheet = Lyrics {
+            lines,
+            display_artist: text(sheet, "displayArtist").unwrap_or_default(),
+            display_title: text(sheet, "displayTitle").unwrap_or_default(),
+            lang: text(sheet, "lang").unwrap_or_default(),
+        };
+        // `synced` is the server's claim; the times are the evidence and the
+        // evidence wins.
+        if sheet.synced() {
+            return Ok(sheet);
+        }
+        plain.get_or_insert(sheet);
+    }
+    Ok(plain.unwrap_or_default())
+}
+
+/// `getLyrics`: the plain-text lyrics of a song, the older endpoint.
+///
+/// It has no timings at all, so what it gives is plain text and nothing more.
+/// No lyrics at all is an empty answer rather than an error: a server says
+/// "none" for a track by answering with no `lyrics` object.
+pub fn lyrics(body: &str) -> Result<Lyrics, SonustError> {
+    let response = envelope(body)?;
+    let Some(value) = response.get("lyrics").filter(|value| !value.is_null()) else {
+        return Ok(Lyrics::default());
+    };
+    let words = text(value, "value").unwrap_or_default();
+    Ok(Lyrics {
+        lines: words
+            .lines()
+            .map(|line| LyricLine {
+                at_ms: None,
+                text: line.to_owned(),
+            })
+            .collect(),
+        display_artist: text(value, "artist").unwrap_or_default(),
+        display_title: text(value, "title").unwrap_or_default(),
+        lang: String::new(),
+    })
 }
 
 /// One album object.

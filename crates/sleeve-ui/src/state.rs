@@ -12,12 +12,18 @@
 //!   player reported.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
-use sleeve_core::{AlbumDetail, Library, Queue, Repeat, SearchResults, Track};
+use sleeve_core::scrobble::{self, Outbox};
+use sleeve_core::{
+    AlbumDetail, Edited, Library, Lyrics, Playlist, PlaylistDetail, Queue, Repeat, SearchResults,
+    Track,
+};
 use sleeve_sonust::{Kind, Secret, ServerInfo, SonustError, Target};
 use sleeve_store::{CONNECTION_KEY, Connection, Store, encode};
 
@@ -26,6 +32,11 @@ use crate::host;
 use crate::icons::Icon;
 use crate::media;
 use crate::player::{PlayerEvent, PlayerHost};
+
+/// The key the plays that have not reached the server are kept under, in the
+/// host's encrypted store: a play is a record of what the listener listened
+/// to, and it is kept beside the connection rather than in the open.
+pub const SCROBBLES_KEY: &str = "scrobbles";
 
 /// Runs `future` under an owner of the app's own, not the screen's.
 ///
@@ -122,6 +133,8 @@ pub enum Route {
     Queue,
     /// One album and its tracks.
     Album(String),
+    /// One playlist and its tracks.
+    Playlist(String),
 }
 
 /// How the connection stands.
@@ -186,6 +199,28 @@ pub enum AlbumState {
     Loaded(Rc<AlbumDetail>),
     /// It could not be loaded.
     Failed,
+}
+
+/// One playlist page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaylistState {
+    /// Loading the playlist.
+    Loading,
+    /// The playlist and its tracks.
+    Loaded(Rc<PlaylistDetail>),
+    /// It could not be loaded.
+    Failed,
+}
+
+/// What the now playing page's lyric sheet is doing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LyricsState {
+    /// Nothing to show: no track, or a track the server has no words for.
+    None,
+    /// The sheet is on its way.
+    Loading,
+    /// The sheet, timed or plain.
+    Loaded(Rc<Lyrics>),
 }
 
 /// Where playback is, as the player reported it.
@@ -268,7 +303,22 @@ struct Inner {
     library: Signal<Rc<Library>>,
     search: Signal<SearchState>,
     album: Signal<AlbumState>,
+    playlist: Signal<PlaylistState>,
+    lyrics: Signal<LyricsState>,
     notice: Signal<Option<String>>,
+    /// The tracks starred so far, as a set to ask about in a row: a star is
+    /// one tap and must not wait for the library to be read again.
+    starred: Signal<Rc<BTreeSet<String>>>,
+    /// The lyric sheets already fetched, by track id: going back to a track
+    /// does not ask the server again.
+    lyrics_cache: RefCell<HashMap<String, Rc<Lyrics>>>,
+    /// The track whose lyrics are being fetched or shown, so a track change
+    /// does not fetch the same sheet twice.
+    lyrics_for: RefCell<Option<String>>,
+    /// The track whose play has been reported, so one listen is one scrobble.
+    reported: RefCell<Option<String>>,
+    /// The plays the server has not taken yet, kept across a restart.
+    outbox: RefCell<Outbox>,
 
     queue: Signal<Queue>,
     started: Signal<bool>,
@@ -319,7 +369,14 @@ impl AppState {
                 library: signal(Rc::new(Library::empty())),
                 search: signal(SearchState::Idle),
                 album: signal(AlbumState::Loading),
+                playlist: signal(PlaylistState::Loading),
+                lyrics: signal(LyricsState::None),
                 notice: signal(None),
+                starred: signal(Rc::new(BTreeSet::new())),
+                lyrics_cache: RefCell::new(HashMap::new()),
+                lyrics_for: RefCell::new(None),
+                reported: RefCell::new(None),
+                outbox: RefCell::new(Outbox::new()),
                 queue: signal_with(Queue::new(Vec::new()), SignalEquals::Never),
                 started: signal(false),
                 playback: signal(Playback::default()),
@@ -358,6 +415,12 @@ impl AppState {
                 state.inner.host.set(true);
                 if let Some(snapshot) = host::snapshot_of(&hello) {
                     state.restore(&snapshot);
+                }
+                // Plays that never reached the server are in the same store as
+                // the connection, and are offered again once there is a server
+                // to offer them to.
+                if let Some(text) = host::vault_load(SCROBBLES_KEY).await {
+                    *state.inner.outbox.borrow_mut() = Outbox::decode(&text);
                 }
             }
             if let Some(connection) = state.load_connection(host).await {
@@ -405,9 +468,7 @@ impl AppState {
         self.inner.form_server.set(connection.server.clone());
         self.inner.form_user.set(connection.user.clone());
         self.inner.form_key.set(connection.api_key.clone());
-        self.inner
-            .formpassword
-            .set(connection.password.clone());
+        self.inner.formpassword.set(connection.password.clone());
     }
 
     /// What the settings form holds.
@@ -453,7 +514,7 @@ impl AppState {
     fn restore(&self, snapshot: &host::Snapshot) {
         // The host's playlist is the play order, so the tracks come back in
         // it and the order is the identity: `next` and `previous` then walk
-        // exactly the way the host's playlist does.
+        // the way the host's playlist does.
         let order: Vec<usize> = (0..snapshot.tracks.len()).collect();
         let Some(queue) = Queue::restore(
             snapshot.tracks.clone(),
@@ -472,7 +533,9 @@ impl AppState {
         // sent to it until the listener changes something. A queue it only
         // remembered is not in a player: the next plan has to carry the items,
         // and the position the listener stopped at.
-        self.inner.host_rev.set(if snapshot.restored { 0 } else { rev });
+        self.inner
+            .host_rev
+            .set(if snapshot.restored { 0 } else { rev });
         if snapshot.restored && snapshot.position_ms > 0 {
             self.inner.restore_seek.set(Some(snapshot.position_ms));
         }
@@ -485,6 +548,9 @@ impl AppState {
                 playback.duration = snapshot.duration_ms as f32 / 1000.0;
             }
         });
+        // The screen has a track again: its words, and a play not yet counted.
+        self.sync_lyrics();
+        self.inner.reported.replace(None);
     }
 
     // ── reading state ─────────────────────────────────────────────────────
@@ -649,9 +715,19 @@ impl AppState {
             Ok(library) => {
                 let songs = library.songs.len();
                 let albums = library.albums.len();
+                self.inner.starred.set(Rc::new(
+                    library
+                        .starred
+                        .iter()
+                        .map(|track| track.id.0.clone())
+                        .collect(),
+                ));
                 self.inner.library.set(Rc::new(library));
                 self.inner.notice.set(None);
                 let _ = (songs, albums);
+                // The server is answering: plays that could not be reported
+                // earlier are offered to it again.
+                self.flush_outbox(api).await;
             }
             Err(error) => {
                 self.inner.connection.set(connection_state_of(&error));
@@ -802,6 +878,424 @@ impl AppState {
     }
 
     // ── browsing ──────────────────────────────────────────────────────────
+
+    /// Whether `track_id` is one the listener starred.
+    pub fn is_starred(&self, track_id: &str) -> bool {
+        self.inner.starred.get().contains(track_id)
+    }
+
+    /// Stars or unstars `track`, on screen at once and at the server right
+    /// after. A server that refuses is told so, and the star goes back.
+    pub fn toggle_star(&self, track: &Track) {
+        let id = track.id.0.clone();
+        let on = !self.is_starred(&id);
+        self.set_starred(&id, on);
+        let Some(api) = self.inner.api.borrow().clone() else {
+            self.set_starred(&id, !on);
+            self.inner
+                .notice
+                .set(Some("收藏要先连上 Sonust".to_owned()));
+            return;
+        };
+        let state = self.clone();
+        app_task(async move {
+            if api.star(&id, on).await.is_err() {
+                state.set_starred(&id, !on);
+                state
+                    .inner
+                    .notice
+                    .set(Some("收藏没能同步到 Sonust".to_owned()));
+            }
+        });
+    }
+
+    /// Puts `track_id` in the starred set, or takes it out.
+    fn set_starred(&self, track_id: &str, on: bool) {
+        self.inner.starred.update(|starred| {
+            let mut next = BTreeSet::clone(starred);
+            if on {
+                next.insert(track_id.to_owned());
+            } else {
+                next.remove(track_id);
+            }
+            *starred = Rc::new(next);
+        });
+    }
+
+    /// What the playlist page is doing.
+    pub fn playlist_state(&self) -> PlaylistState {
+        self.inner.playlist.get()
+    }
+
+    /// Opens the playlist page for `playlist_id` and loads its tracks.
+    pub fn open_playlist(&self, playlist_id: &str) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        self.inner.playlist.set(PlaylistState::Loading);
+        self.inner
+            .route
+            .set(Route::Playlist(playlist_id.to_owned()));
+        let state = self.clone();
+        let playlist_id = playlist_id.to_owned();
+        app_task(async move {
+            let next = match api.playlist(&playlist_id).await {
+                Ok(detail) => PlaylistState::Loaded(Rc::new(detail)),
+                Err(_) => PlaylistState::Failed,
+            };
+            state.inner.playlist.set(next);
+        });
+    }
+
+    /// Reads the playlist list again, after one was made, changed or deleted.
+    pub fn refresh_playlists(&self) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let state = self.clone();
+        app_task(async move {
+            if let Ok(playlists) = api.playlists().await {
+                state.set_playlists(playlists);
+            }
+        });
+    }
+
+    /// Replaces the library's playlist list with `playlists`.
+    fn set_playlists(&self, playlists: Vec<Playlist>) {
+        self.inner.library.update(|library| {
+            let mut next = (**library).clone();
+            next.playlists = playlists;
+            *library = Rc::new(next);
+        });
+    }
+
+    /// Makes a playlist called `name`, with the track playing now in it when
+    /// there is one: a new playlist with nothing in it is a chore.
+    pub fn create_playlist(&self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let current = self.now().map(|now| now.id);
+        let state = self.clone();
+        let name = name.to_owned();
+        app_task(async move {
+            let songs: Vec<&str> = current.iter().map(String::as_str).collect();
+            match api.create_playlist(&name, &songs).await {
+                Ok(()) => state.refresh_playlists(),
+                Err(_) => state.inner.notice.set(Some("歌单没能建起来".to_owned())),
+            }
+        });
+    }
+
+    /// Adds the track playing now to a playlist, and reads the playlist again.
+    pub fn add_now_playing_to(&self, playlist_id: &str) {
+        let Some(now) = self.now() else {
+            self.inner.notice.set(Some("现在没有在播放的歌".to_owned()));
+            return;
+        };
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let state = self.clone();
+        let playlist_id = playlist_id.to_owned();
+        let id = now.id;
+        app_task(async move {
+            match api
+                .update_playlist(&playlist_id, &[id.as_str()], &[], None)
+                .await
+            {
+                Ok(()) => state.reload_playlist(&api, &playlist_id).await,
+                Err(_) => state.inner.notice.set(Some("没能加到歌单里".to_owned())),
+            }
+        });
+    }
+
+    /// Takes the track at `index` of the open playlist out of it.
+    pub fn remove_from_playlist(&self, playlist_id: &str, index: usize) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let state = self.clone();
+        let playlist_id = playlist_id.to_owned();
+        let index = index.to_string();
+        app_task(async move {
+            match api
+                .update_playlist(&playlist_id, &[], &[index.as_str()], None)
+                .await
+            {
+                Ok(()) => {
+                    state.reload_playlist(&api, &playlist_id).await;
+                    state.refresh_playlists();
+                }
+                Err(_) => state.inner.notice.set(Some("没能从歌单里删掉".to_owned())),
+            }
+        });
+    }
+
+    /// Deletes a playlist and goes back to the library.
+    pub fn delete_playlist(&self, playlist_id: &str) {
+        let Some(api) = self.inner.api.borrow().clone() else {
+            return;
+        };
+        let state = self.clone();
+        let playlist_id = playlist_id.to_owned();
+        app_task(async move {
+            match api.delete_playlist(&playlist_id).await {
+                Ok(()) => {
+                    state.inner.route.set(Route::Main);
+                    state.inner.group.set(LibraryGroup::Playlists);
+                    state.refresh_playlists();
+                }
+                Err(_) => state.inner.notice.set(Some("歌单没能删掉".to_owned())),
+            }
+        });
+    }
+
+    /// Reads the open playlist again.
+    async fn reload_playlist(&self, api: &Api, playlist_id: &str) {
+        if let Ok(detail) = api.playlist(playlist_id).await {
+            self.inner
+                .playlist
+                .set(PlaylistState::Loaded(Rc::new(detail)));
+        }
+    }
+
+    /// Plays a playlist from its first track.
+    pub fn play_playlist(&self, detail: &PlaylistDetail, from: Option<usize>) {
+        let tracks = detail.tracks.clone();
+        if tracks.is_empty() {
+            return;
+        }
+        self.play_tracks(tracks, from.unwrap_or(0));
+    }
+
+    // ── lyrics ────────────────────────────────────────────────────────────
+
+    /// What the now playing page's lyric sheet is doing.
+    pub fn lyrics(&self) -> LyricsState {
+        self.inner.lyrics.get()
+    }
+
+    /// Which line of a timed sheet is playing, at the position the player
+    /// reported. `None` for a plain sheet: plain words never highlight.
+    pub fn lyric_line(&self) -> Option<usize> {
+        let position_ms = (self.inner.playback.get().position.max(0.0) * 1000.0) as u64;
+        match self.inner.lyrics.get() {
+            LyricsState::Loaded(lyrics) => lyrics.line_at(position_ms),
+            _ => None,
+        }
+    }
+
+    /// Jumps to the line at `index` of a timed sheet.
+    pub fn seek_to_line(&self, index: usize) {
+        let LyricsState::Loaded(lyrics) = self.inner.lyrics.get() else {
+            return;
+        };
+        let Some(ms) = lyrics.lines.get(index).and_then(|line| line.at_ms) else {
+            return;
+        };
+        let length = self.now().map(|now| now.length_secs).unwrap_or(0.0);
+        if length <= 0.0 {
+            return;
+        }
+        self.seek_ratio((ms as f32 / 1000.0) / length);
+    }
+
+    /// Makes sure the lyric sheet of the track playing now is loaded — once
+    /// per track, and out of the cache when it has been seen before.
+    fn sync_lyrics(&self) {
+        let Some(current) = self.inner.queue.with(|queue| queue.current().cloned()) else {
+            self.inner.lyrics_for.replace(None);
+            self.inner.lyrics.set(LyricsState::None);
+            return;
+        };
+        if self.inner.lyrics_for.borrow().as_deref() == Some(current.id.as_str()) {
+            return;
+        }
+        self.inner.lyrics_for.replace(Some(current.id.0.clone()));
+        if let Some(cached) = self.inner.lyrics_cache.borrow().get(current.id.as_str()) {
+            self.inner
+                .lyrics
+                .set(LyricsState::Loaded(Rc::clone(cached)));
+            return;
+        }
+        let Some(api) = self.inner.api.borrow().clone() else {
+            self.inner.lyrics.set(LyricsState::None);
+            return;
+        };
+        self.inner.lyrics.set(LyricsState::Loading);
+        let state = self.clone();
+        let id = current.id.0.clone();
+        let artist = current.artist.clone();
+        let title = current.title.clone();
+        app_task(async move {
+            let sheet = api.lyrics(&id, &artist, &title).await.unwrap_or_default();
+            let sheet = Rc::new(sheet);
+            state
+                .inner
+                .lyrics_cache
+                .borrow_mut()
+                .insert(id.clone(), Rc::clone(&sheet));
+            // A slower answer for an older track must not replace the sheet of
+            // the one that is playing now.
+            if state.inner.lyrics_for.borrow().as_deref() == Some(id.as_str()) {
+                state.inner.lyrics.set(if sheet.is_empty() {
+                    LyricsState::None
+                } else {
+                    LyricsState::Loaded(sheet)
+                });
+            }
+        });
+    }
+
+    // ── play counts ───────────────────────────────────────────────────────
+
+    /// Reports the play of the current track once the listener has heard
+    /// enough of it, and offers anything that failed to the server again.
+    fn note_playback(&self) {
+        let Some(now) = self.now() else {
+            return;
+        };
+        let threshold = scrobble::due_after(now.length_secs);
+        let mut reported = self.inner.reported.borrow_mut();
+        if now.position_secs < threshold {
+            // Back at the top of the track: a replay of the same track counts
+            // as a play of its own.
+            if reported.is_some() {
+                *reported = None;
+            }
+            return;
+        }
+        if !now.playing || reported.as_deref() == Some(now.id.as_str()) {
+            return;
+        }
+        *reported = Some(now.id.clone());
+        drop(reported);
+        self.report_play(&now.id);
+    }
+
+    /// Hands one play to the server; a play that does not get there waits in
+    /// the outbox instead of being retried in a loop.
+    fn report_play(&self, track_id: &str) {
+        let at = now_secs();
+        let Some(api) = self.inner.api.borrow().clone() else {
+            self.remember_play(track_id, at);
+            return;
+        };
+        let state = self.clone();
+        let id = track_id.to_owned();
+        app_task(async move {
+            match api.scrobble(&id, at, true).await {
+                Ok(()) => {
+                    // The server is answering: whatever was waiting goes now.
+                    state.flush_outbox(api).await;
+                }
+                Err(_) => state.remember_play(&id, at),
+            }
+        });
+    }
+
+    /// Puts a play that did not reach the server in the outbox, and writes the
+    /// outbox down where it survives a restart.
+    fn remember_play(&self, track_id: &str, at_secs: u64) {
+        self.inner.outbox.borrow_mut().push(track_id, at_secs);
+        self.save_outbox();
+    }
+
+    /// Offers every play the outbox is due to report, once.
+    async fn flush_outbox(&self, api: Rc<Api>) {
+        let due = {
+            let now = now_secs();
+            self.inner.outbox.borrow().due(now)
+        };
+        if due.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        for play in due {
+            match api.scrobble(&play.track_id, play.at_secs, true).await {
+                Ok(()) => self
+                    .inner
+                    .outbox
+                    .borrow_mut()
+                    .settle(&play.track_id, play.at_secs),
+                Err(_) => {
+                    self.inner
+                        .outbox
+                        .borrow_mut()
+                        .mark_failed(&play.track_id, play.at_secs, now)
+                }
+            }
+        }
+        self.save_outbox();
+    }
+
+    /// How many plays are waiting to be reported.
+    pub fn pending_plays(&self) -> usize {
+        self.inner.outbox.borrow().len()
+    }
+
+    /// Writes the outbox into the host's encrypted store.
+    fn save_outbox(&self) {
+        if !self.has_host() || nsh_core::element::try_os().is_none() {
+            return;
+        }
+        let text = self.inner.outbox.borrow().encode();
+        app_task(async move {
+            host::vault_save(SCROBBLES_KEY, &text).await;
+        });
+    }
+
+    // ── editing the queue ─────────────────────────────────────────────────
+
+    /// Takes the track at `position` of the play order out of the queue.
+    pub fn queue_remove_at(&self, position: usize) {
+        let mut edited = false;
+        self.inner.queue.update(|queue| {
+            if let Some(index) = queue.order().get(position).copied() {
+                queue.remove(index);
+                edited = true;
+            }
+        });
+        if edited {
+            self.bump_rev();
+            self.carry_out();
+        }
+    }
+
+    /// Empties the queue.
+    pub fn queue_clear(&self) {
+        self.inner.queue.update(|queue| queue.clear());
+        self.bump_rev();
+        self.carry_out();
+    }
+
+    /// Makes the track at `position` of the play order the next one.
+    pub fn queue_play_next(&self, position: usize) {
+        let mut edited = false;
+        self.inner.queue.update(|queue| {
+            if let Some(index) = queue.order().get(position).copied() {
+                edited = queue.play_next(index) != Edited::Unchanged;
+            }
+        });
+        if edited {
+            self.bump_rev();
+            self.carry_out();
+        }
+    }
+
+    /// Adds `track` to the end of the queue.
+    pub fn enqueue(&self, track: &Track) {
+        self.inner.queue.update(|queue| {
+            queue.add(track.clone());
+        });
+        self.bump_rev();
+        self.carry_out();
+    }
 
     /// Opens the album page for `album_id` and loads its tracks.
     pub fn open_album(&self, album_id: &str) {
@@ -1019,6 +1513,10 @@ impl AppState {
     /// Carries out what the reducer just decided: load and start the track it
     /// moved to, resume the one already loaded, or stop.
     fn carry_out(&self) {
+        // What the screen shows beside the transport follows the track.
+        self.sync_lyrics();
+        // A track that just started has not been listened to yet.
+        self.inner.reported.replace(None);
         if self.has_host() {
             self.host_plan(None);
             return;
@@ -1165,17 +1663,25 @@ impl AppState {
             }
         });
 
-        let Some(cursor) = state.cursor else {
+        let mut moved = false;
+        if let Some(cursor) = state.cursor {
+            // The host moved the queue: a media key, the lock screen, or the end
+            // of a track, which is the host carrying out the plan the reducer
+            // gave it. The queue follows to where it is — without deciding
+            // anything, and without sending the host a plan back.
+            self.inner.queue.update(|queue| {
+                moved = queue.follow(cursor, state.playing);
+            });
+            self.inner.started.set(true);
+        }
+        if moved {
+            // A new track: its lyrics are not the ones on screen, and the
+            // position in this message is still the old track's.
+            self.sync_lyrics();
+            self.inner.reported.replace(None);
             return;
-        };
-        // The host moved the queue: a media key, the lock screen, or the end
-        // of a track, which is the host carrying out the plan the reducer
-        // gave it. The queue follows to where it is — without deciding
-        // anything, and without sending the host a plan back.
-        self.inner.queue.update(|queue| {
-            queue.follow(cursor, state.playing);
-        });
-        self.inner.started.set(true);
+        }
+        self.note_playback();
     }
 
     /// What the player reported.
@@ -1211,6 +1717,7 @@ impl AppState {
                         playback.duration = duration_secs;
                     }
                 });
+                self.note_playback();
             }
             PlayerEvent::Buffering(buffering) => {
                 self.inner.playback.update(|playback| {
@@ -1291,6 +1798,14 @@ pub fn duration(secs: f32) -> String {
         0
     };
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Now, in seconds since the Unix epoch: what a scrobble is timestamped with.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! calls the free functions of [`crate::parse`] with the same URLs this
 //! builds — one implementation of the protocol, two ways to reach it.
 
-use sleeve_core::{Album, AlbumDetail, SearchResults, Track};
+use sleeve_core::{Album, AlbumDetail, Lyrics, Playlist, PlaylistDetail, SearchResults, Track};
 
 use crate::error::SonustError;
 use crate::http;
@@ -143,6 +143,112 @@ impl<T: Transport> Client<T> {
     /// The URL of a cover, scaled to `size`.
     pub fn cover_url(&self, cover_id: Option<&str>, size: u32) -> Option<String> {
         self.target.cover_url(cover_id, size)
+    }
+
+    /// `star`: marks a track as one the listener starred.
+    pub fn star(&self, song_id: &str) -> Result<(), SonustError> {
+        self.get_json("star", &[("id", song_id)])
+            .and_then(|body| parse::ok(&body))
+    }
+
+    /// `unstar`: takes the star off a track.
+    pub fn unstar(&self, song_id: &str) -> Result<(), SonustError> {
+        self.get_json("unstar", &[("id", song_id)])
+            .and_then(|body| parse::ok(&body))
+    }
+
+    /// `getStarred2`: the tracks the listener starred, as the server keeps
+    /// them.
+    pub fn starred(&self) -> Result<Vec<Track>, SonustError> {
+        self.get_json("getStarred2", &[])
+            .and_then(|body| parse::starred(&body))
+    }
+
+    /// `getPlaylists`: the playlists, without their tracks.
+    pub fn playlists(&self) -> Result<Vec<Playlist>, SonustError> {
+        self.get_json("getPlaylists", &[])
+            .and_then(|body| parse::playlists(&body))
+    }
+
+    /// `getPlaylist`: one playlist with its tracks.
+    pub fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail, SonustError> {
+        self.get_json("getPlaylist", &[("id", playlist_id)])
+            .and_then(|body| parse::playlist(&body))
+    }
+
+    /// `createPlaylist`: a new playlist, with `songs` in it when any are
+    /// given.
+    pub fn create_playlist(&self, name: &str, songs: &[&str]) -> Result<(), SonustError> {
+        let ids = songs.join(",");
+        let mut params: Vec<(&str, &str)> = vec![("name", name)];
+        if !ids.is_empty() {
+            params.push(("songId", &ids));
+        }
+        self.get_json("createPlaylist", &params)
+            .and_then(|body| parse::ok(&body))
+    }
+
+    /// `updatePlaylist`: adds `add`, removes `remove`, and renames when a name
+    /// is given. Everything it is asked to do, it does in one request.
+    pub fn update_playlist(
+        &self,
+        playlist_id: &str,
+        add: &[&str],
+        remove: &[&str],
+        name: Option<&str>,
+    ) -> Result<(), SonustError> {
+        let add = add.join(",");
+        let remove = remove.join(",");
+        let mut params: Vec<(&str, &str)> = vec![("playlistId", playlist_id)];
+        if !add.is_empty() {
+            params.push(("songIdToAdd", &add));
+        }
+        if !remove.is_empty() {
+            params.push(("songIndexToRemove", &remove));
+        }
+        if let Some(name) = name {
+            params.push(("name", name));
+        }
+        self.get_json("updatePlaylist", &params)
+            .and_then(|body| parse::ok(&body))
+    }
+
+    /// `deletePlaylist`: the playlist is gone.
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), SonustError> {
+        self.get_json("deletePlaylist", &[("id", playlist_id)])
+            .and_then(|body| parse::ok(&body))
+    }
+
+    /// `getLyricsBySongId`: the timed or plain lyric sheets of a track.
+    pub fn lyrics_by_song_id(&self, song_id: &str) -> Result<Lyrics, SonustError> {
+        self.get_json("getLyricsBySongId", &[("id", song_id)])
+            .and_then(|body| parse::lyrics_by_song_id(&body))
+    }
+
+    /// `getLyrics`: the plain-text lyrics of a song, by artist and title.
+    pub fn lyrics(&self, artist: &str, title: &str) -> Result<Lyrics, SonustError> {
+        self.get_json("getLyrics", &[("artist", artist), ("title", title)])
+            .and_then(|body| parse::lyrics(&body))
+    }
+
+    /// `scrobble`: one play of a track, at the time it happened.
+    ///
+    /// `time_secs` is seconds since the Unix epoch: the protocol asks for the
+    /// moment the play started, not the moment the client reports it, which is
+    /// what makes a play reported a day late still land in the right place.
+    pub fn scrobble(
+        &self,
+        song_id: &str,
+        time_secs: u64,
+        submission: bool,
+    ) -> Result<(), SonustError> {
+        let time = time_secs.to_string();
+        let submission = if submission { "true" } else { "false" };
+        self.get_json(
+            "scrobble",
+            &[("id", song_id), ("time", &time), ("submission", submission)],
+        )
+        .and_then(|body| parse::ok(&body))
     }
 
     fn get_json(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<String, SonustError> {

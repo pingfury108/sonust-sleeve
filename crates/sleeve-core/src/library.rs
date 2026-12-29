@@ -6,6 +6,7 @@
 //! the search results can be reasoned about — and tested — without a server.
 
 use crate::model::{Album, Artist, Track};
+use crate::playlist::Playlist;
 
 /// Everything the app drew from the server at one moment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub struct Library {
     pub recent: Vec<Album>,
     /// Recently added albums: the home page's rows.
     pub newest: Vec<Album>,
+    /// The playlists the user made on the server.
+    pub playlists: Vec<Playlist>,
+    /// The tracks the user starred, as the server keeps them.
+    pub starred: Vec<Track>,
 }
 
 /// What one search asked of the server came back with.
@@ -76,6 +81,13 @@ impl Library {
             .filter(|track| track.album_id.as_str() == album_id)
             .cloned()
             .collect()
+    }
+
+    /// Whether the server lists `track_id` as starred.
+    pub fn is_starred(&self, track_id: &str) -> bool {
+        self.starred
+            .iter()
+            .any(|track| track.id.as_str() == track_id)
     }
 }
 

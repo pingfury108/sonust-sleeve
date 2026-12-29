@@ -1,16 +1,23 @@
 //! Sleeve's domain core: the shapes the app reasons about (tracks, albums,
-//! artists), one loaded library snapshot, and the playback queue reducer.
+//! artists, playlists, lyrics), one loaded library snapshot, and the playback
+//! queue reducer.
 //!
 //! This crate has no UI and no `nsh` dependency on purpose: it is plain Rust,
-//! testable with `cargo test` alone, and it is what the UI crate
-//! (`crates/sleeve-ui`) draws. Everything that needs the screen, the platform
-//! or the network stays out of here.
+//! dependency-free, testable with `cargo test` alone, and it is what the UI
+//! crate (`crates/sleeve-ui`) draws. Everything that needs the screen, the
+//! platform or the network stays out of here.
 
 pub mod library;
+pub mod lyrics;
 pub mod mock;
 pub mod model;
+pub mod playlist;
 pub mod queue;
+pub mod scrobble;
 
 pub use library::{AlbumDetail, Library, SearchResults};
-pub use model::{Album, AlbumId, Artist, ArtistId, Track, TrackId};
-pub use queue::{Advance, Queue, Repeat};
+pub use lyrics::{LyricLine, Lyrics};
+pub use model::{Album, AlbumId, Artist, ArtistId, PlaylistId, Track, TrackId};
+pub use playlist::{Playlist, PlaylistChange, PlaylistDetail};
+pub use queue::{Advance, Edited, Queue, Repeat};
+pub use scrobble::{Outbox, Pending};

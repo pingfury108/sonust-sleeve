@@ -1296,19 +1296,16 @@ pub fn settings(state: AppState) -> impl IntoElement {
                         view()
                             .flex_col()
                             .pt(px(34.0))
+                            .child(view().h(px(1.0)).w_full().bg(move || sleeve().hair))
                             .child(
-                                view()
-                                    .h(px(1.0))
-                                    .w_full()
-                                    .bg(move || sleeve().hair),
-                            )
-                            .child(
-                                text("已保存的连接用系统的密钥库加密存放，\
-                                      不写进日志，也不进这个应用的明文文件。")
-                                    .pt_4()
-                                    .pb_3()
-                                    .text_size(px(12.0))
-                                    .text_color(move || sleeve().muted),
+                                text(
+                                    "已保存的连接用系统的密钥库加密存放，\
+                                      不写进日志，也不进这个应用的明文文件。",
+                                )
+                                .pt_4()
+                                .pb_3()
+                                .text_size(px(12.0))
+                                .text_color(move || sleeve().muted),
                             )
                             .child(
                                 view()
