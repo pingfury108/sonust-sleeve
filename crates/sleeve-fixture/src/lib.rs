@@ -969,8 +969,20 @@ fn search_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Respon
             .unwrap_or(default)
             .min(500)
     };
+    let offset = |key: &str| {
+        query
+            .get(key)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    // Each list is built whole and then cut to the page that was asked for:
+    // a page's entries — an artist's `ar-N` in particular — are the same
+    // entries wherever in the list they land, so walking the pages adds up.
+    let page = |items: Vec<Value>, size: usize, from: usize| -> Vec<Value> {
+        items.into_iter().skip(from).take(size).collect()
+    };
 
-    let artists: Vec<Value> = {
+    let all_artists: Vec<Value> = {
         let mut seen: Vec<&str> = Vec::new();
         for album in &fixture.albums {
             if matches(&album.artist) && !seen.contains(&album.artist.as_str()) {
@@ -978,7 +990,6 @@ fn search_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Respon
             }
         }
         seen.into_iter()
-            .take(limit("artistCount", 20))
             .enumerate()
             .map(|(index, name)| {
                 json!({
@@ -989,26 +1000,37 @@ fn search_endpoint(query: &HashMap<String, String>, fixture: &Fixture) -> Respon
             })
             .collect()
     };
-    let albums: Vec<Value> = fixture
-        .albums
-        .iter()
-        .filter(|album| matches(&album.name) || matches(&album.artist))
-        .take(limit("albumCount", 20))
-        .map(|album| album_json(album, fixture.config.tracks_per_album))
-        .collect();
-    let songs: Vec<Value> = fixture
-        .tracks
-        .iter()
-        .filter(|track| {
-            matches(&track.title)
-                || fixture
-                    .albums
-                    .iter()
-                    .any(|a| a.id == track.album && matches(&a.name))
-        })
-        .take(limit("songCount", 20))
-        .map(|track| song_json(track, fixture))
-        .collect();
+    let artists = page(
+        all_artists,
+        limit("artistCount", 20),
+        offset("artistOffset"),
+    );
+    let albums = page(
+        fixture
+            .albums
+            .iter()
+            .filter(|album| matches(&album.name) || matches(&album.artist))
+            .map(|album| album_json(album, fixture.config.tracks_per_album))
+            .collect(),
+        limit("albumCount", 20),
+        offset("albumOffset"),
+    );
+    let songs = page(
+        fixture
+            .tracks
+            .iter()
+            .filter(|track| {
+                matches(&track.title)
+                    || fixture
+                        .albums
+                        .iter()
+                        .any(|a| a.id == track.album && matches(&a.name))
+            })
+            .map(|track| song_json(track, fixture))
+            .collect(),
+        limit("songCount", 20),
+        offset("songOffset"),
+    );
 
     // A single-element list as an object: the habit a JSON-from-XML server
     // has, and something the client has to read either way.

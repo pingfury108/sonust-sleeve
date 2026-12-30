@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sleeve_fixture::{Config, Fixture, Scrobble, start};
-use sleeve_sonust::{AlbumList, Client, Kind, Secret, StdHttp, Target};
+use sleeve_sonust::{AlbumList, Client, Kind, Page, Secret, StdHttp, Target};
 
 fn target_for(server: &str, config: &Config) -> Target {
     Target::new(
@@ -436,4 +436,165 @@ fn the_time_a_play_happened_at_is_what_the_server_is_told() {
 /// by name.
 fn fixture_title(config: &Config, index: usize) -> String {
     Fixture::new(config.clone()).tracks[index].title.clone()
+}
+
+// ── the whole library, however many pages it takes ─────────────────────────
+//
+// A server answers `search3` at most 500 at a time. A library larger than
+// that is several pages, and a client that asks once shows a fraction of the
+// listener's music. These go over a real socket, so what is checked is the
+// request the fixture sees — `songOffset` and friends — and not a mock's
+// opinion of it.
+
+/// 150 albums of 8 tracks: 1200 songs, which one `search3` cannot carry.
+fn big_library() -> Config {
+    Config {
+        albums: 150,
+        tracks_per_album: 8,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn a_library_larger_than_a_page_is_read_whole_over_the_wire() {
+    let config = big_library();
+    let server = start("127.0.0.1:0", Fixture::new(config.clone())).unwrap();
+    let client = Client::new(target_for(&server.url(), &config), StdHttp);
+
+    let all = client.search_all("").unwrap();
+    assert_eq!(all.songs.len(), 1200);
+    assert_eq!(all.albums.len(), 150);
+    assert!(!all.artists.is_empty());
+
+    // Every song once, in the order the server keeps them: page two goes on
+    // where page one stopped rather than repeating it.
+    let ids: std::collections::HashSet<&str> = all.songs.iter().map(|t| t.id.0.as_str()).collect();
+    assert_eq!(ids.len(), 1200, "no song is listed twice");
+    assert_eq!(all.songs[0].id.0, "tr-1");
+    assert_eq!(all.songs[499].id.0, "tr-500");
+    assert_eq!(all.songs[500].id.0, "tr-501");
+    assert_eq!(all.songs[1199].id.0, "tr-1200");
+
+    // What a single ask gives back is the truncation this replaces.
+    let one_page = client.search("", 500, 500, 500).unwrap();
+    assert_eq!(one_page.songs.len(), 500);
+    server.stop();
+}
+
+#[test]
+fn a_page_starts_where_its_offset_says() {
+    let config = big_library();
+    let fixture = Fixture::new(config.clone());
+    let server = start("127.0.0.1:0", fixture.clone()).unwrap();
+    let client = Client::new(target_for(&server.url(), &config), StdHttp);
+
+    // The songs page at 500, the albums page at 100, in one request.
+    let page = client
+        .search_page(
+            "",
+            Page {
+                songs: 10,
+                albums: 5,
+                artists: 0,
+                song_offset: 500,
+                album_offset: 100,
+                artist_offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.songs.len(), 10);
+    assert_eq!(page.songs[0].id.0, "tr-501");
+    assert_eq!(page.songs[9].id.0, "tr-510");
+    assert_eq!(page.albums.len(), 5);
+    assert_eq!(page.albums[0].id.0, "al-101");
+    assert!(page.artists.is_empty(), "asked for no artists, got none");
+
+    // Past the end of the library: an empty page, which is how the walk
+    // knows it is done. The last real page is the tail the walk ends on.
+    let tail = client
+        .search_page(
+            "",
+            Page {
+                songs: 500,
+                song_offset: 1000,
+                ..Page::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(tail.songs.len(), 200, "1200 songs: 1000 to the end");
+    assert_eq!(tail.songs[199].id.0, "tr-1200");
+    let beyond = client
+        .search_page(
+            "",
+            Page {
+                songs: 500,
+                song_offset: 1200,
+                ..Page::default()
+            },
+        )
+        .unwrap();
+    assert!(beyond.songs.is_empty());
+    assert!(beyond.albums.is_empty());
+    server.stop();
+}
+
+#[test]
+fn a_server_that_ignores_offsets_ends_the_walk_instead_of_looping() {
+    // A server that answers every page with the first one, whatever offset it
+    // was asked for: nothing new ever arrives, and the client has to stop.
+    let songs: Vec<serde_json::Value> = (1..=500)
+        .map(|index| {
+            serde_json::json!({
+                "id": format!("tr-{index}"),
+                "title": format!("Track {index}"),
+                "artist": "Artist",
+                "album": "Album",
+                "albumId": "al-1",
+                "duration": 200,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "subsonic-response": {
+            "status": "ok",
+            "version": "1.16.1",
+            "type": "sonust",
+            "searchResult3": { "song": songs },
+        }
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            counter.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let client = Client::new(
+        Target::new(
+            format!("http://{addr}"),
+            "admin",
+            Secret::ApiKey("k".to_owned()),
+        ),
+        StdHttp,
+    );
+    let all = client.search_all("").unwrap();
+    assert_eq!(all.songs.len(), 500, "the page it did send is kept, once");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the second page brings nothing new and ends the walk"
+    );
 }

@@ -347,6 +347,15 @@ struct Inner {
     /// the listener stopped rather than at the top of the track).
     restore_seek: Cell<Option<u64>>,
 
+    /// Which connection the app is on, as the server and the listener it
+    /// knows it by: what tells a save that changed nothing from a save that
+    /// moved to another library.
+    identity: RefCell<Option<(String, String)>>,
+    /// One more each time a connection is started or forgotten. A request
+    /// that comes back from an older one is dropped rather than written over
+    /// the library the app is on now.
+    generation: Cell<u64>,
+
     // The settings form.
     form_server: Signal<String>,
     form_user: Signal<String>,
@@ -396,6 +405,8 @@ impl AppState {
                 host_rev: Cell::new(0),
                 loaded: RefCell::new(None),
                 restore_seek: Cell::new(None),
+                identity: RefCell::new(None),
+                generation: Cell::new(0),
                 form_server: signal(String::new()),
                 form_user: signal(String::new()),
                 form_key: signal(String::new()),
@@ -740,6 +751,16 @@ impl AppState {
     // ── connecting ────────────────────────────────────────────────────────
 
     /// Connects to `connection`: pings, then hands over the library.
+    ///
+    /// Moving to another server empties the old library at once — the screens
+    /// never show one server's music under another's name — and stops what
+    /// was playing, because the queue holds that server's tracks and nothing
+    /// the new one can serve. A save that only changed the credential for the
+    /// same server and listener leaves the music alone.
+    ///
+    /// Every connection gets its own generation: a ping or a library read
+    /// that comes back after the listener moved on is dropped instead of
+    /// being written over the newer one.
     pub fn connect(&self, connection: Connection) {
         if !connection.is_complete() {
             self.inner.connection.set(ConnectionState::Unconfigured);
@@ -753,52 +774,137 @@ impl AppState {
         let target = Target::new(connection.server.trim(), connection.user.trim(), secret);
         let api = Rc::new(Api::new(Rc::new(target)));
         *self.inner.api.borrow_mut() = Some(Rc::clone(&api));
+
+        let identity = (
+            connection.server.trim().to_owned(),
+            connection.user.trim().to_owned(),
+        );
+        let switched = match self.inner.identity.borrow().as_ref() {
+            Some(previous) => *previous != identity,
+            // Nothing was connected yet: this is the first start, and a queue
+            // the host restored is that same server's music.
+            None => false,
+        };
+        self.inner.identity.replace(Some(identity));
+        let generation = self.inner.generation.get() + 1;
+        self.inner.generation.set(generation);
+
+        self.empty_library();
+        if switched {
+            self.forget_playback();
+        }
         self.inner.connection.set(ConnectionState::Connecting);
 
+        // Without an engine there is nothing to run the request on: that is a
+        // unit test, and everything above it is what the test is asking
+        // about. The app itself always has one.
+        if nsh_core::element::try_os().is_none() {
+            return;
+        }
         let state = self.clone();
         app_task(async move {
             match api.ping().await {
                 Ok(info) => {
+                    if state.is_stale(generation) {
+                        return;
+                    }
                     let server = describe(&info);
                     state
                         .inner
                         .connection
                         .set(ConnectionState::Ready { server });
-                    state.load_library(api, info).await;
+                    state.load_library(api, info, generation).await;
                 }
                 Err(error) => {
+                    if state.is_stale(generation) {
+                        return;
+                    }
                     state.inner.connection.set(connection_state_of(&error));
                 }
             }
         });
     }
 
-    async fn load_library(&self, api: Rc<Api>, info: ServerInfo) {
+    /// Whether a request started under `generation` has been overtaken by a
+    /// newer connection.
+    fn is_stale(&self, generation: u64) -> bool {
+        self.inner.generation.get() != generation
+    }
+
+    /// Puts the screens back to "nothing read yet" and leaves any page that
+    /// showed part of the old library.
+    fn empty_library(&self) {
+        self.inner.library.set(Rc::new(Library::empty()));
+        self.inner.songs_ordered.set(Rc::new(Vec::new()));
+        self.inner.starred.set(Rc::new(BTreeSet::new()));
+        self.inner.search.set(SearchState::Idle);
+        self.inner.playlist.set(PlaylistState::Loading);
+        self.inner.album.set(AlbumState::Loading);
+        self.inner.lyrics.set(LyricsState::None);
+        self.inner.lyrics_for.replace(None);
+        self.inner.lyrics_cache.borrow_mut().clear();
+        self.inner.route.set(Route::Main);
+        self.inner.notice.set(None);
+    }
+
+    /// Stops the music and drops the queue: the tracks belong to the server
+    /// the app has just left, and the new one cannot serve them.
+    fn forget_playback(&self) {
+        self.inner.queue.update(|queue| queue.clear());
+        self.bump_rev();
+        *self.inner.loaded.borrow_mut() = None;
+        self.inner.restore_seek.set(None);
+        self.inner.playback.set(Playback::default());
+        self.carry_out();
+    }
+
+    async fn load_library(&self, api: Rc<Api>, info: ServerInfo, generation: u64) {
         match api.library(&info).await {
             Ok(library) => {
-                let songs = library.songs.len();
-                let albums = library.albums.len();
-                self.inner.starred.set(Rc::new(
-                    library
-                        .starred
-                        .iter()
-                        .map(|track| track.id.0.clone())
-                        .collect(),
-                ));
-                self.inner
-                    .songs_ordered
-                    .set(Rc::new(sleeve_core::songs_by_pinyin(&library.songs)));
-                self.inner.library.set(Rc::new(library));
-                self.inner.notice.set(None);
-                let _ = (songs, albums);
-                // The server is answering: plays that could not be reported
-                // earlier are offered to it again.
-                self.flush_outbox(api).await;
+                if self.apply_library(library, generation) {
+                    // The server is answering: plays that could not be
+                    // reported earlier are offered to it again.
+                    self.flush_outbox(api).await;
+                }
             }
             Err(error) => {
+                if self.is_stale(generation) {
+                    return;
+                }
+                // Nothing of the old server stays on the screen behind it.
+                self.empty_library();
                 self.inner.connection.set(connection_state_of(&error));
             }
         }
+    }
+
+    /// Puts a library the server sent on the screens, unless a newer
+    /// connection has taken over in the meantime. Says whether it was put
+    /// there: a library that arrived late is dropped, not shown.
+    fn apply_library(&self, library: Library, generation: u64) -> bool {
+        if self.is_stale(generation) {
+            log::info!("library: an answer from an earlier connection was dropped");
+            return false;
+        }
+        log::info!(
+            "library: {} songs, {} albums, {} artists",
+            library.songs.len(),
+            library.albums.len(),
+            library.artists.len()
+        );
+        self.inner.starred.set(Rc::new(
+            library
+                .starred
+                .iter()
+                .map(|track| track.id.0.clone())
+                .collect(),
+        ));
+        self.inner
+            .songs_ordered
+            .set(Rc::new(sleeve_core::songs_by_pinyin(&library.songs)));
+        self.inner.library.set(Rc::new(library));
+        self.inner.notice.set(None);
+        true
     }
 
     /// Reads the settings form and connects with it, keeping it where this
@@ -831,9 +937,19 @@ impl AppState {
         self.inner.confirming_clear.set(false);
         self.fill_form(&Connection::default());
         self.inner.api.borrow_mut().take();
+        self.inner.identity.replace(None);
+        // Anything still in flight was asked of a server the app no longer
+        // has a connection to.
+        self.inner.generation.set(self.inner.generation.get() + 1);
         self.inner.library.set(Rc::new(Library::empty()));
         self.inner.songs_ordered.set(Rc::new(Vec::new()));
+        self.inner.starred.set(Rc::new(BTreeSet::new()));
         self.inner.search.set(SearchState::Idle);
+        self.inner.lyrics.set(LyricsState::None);
+        self.inner.lyrics_for.replace(None);
+        self.inner.lyrics_cache.borrow_mut().clear();
+        // The queue was that server's music and there is no server now.
+        self.forget_playback();
         self.inner.connection.set(ConnectionState::Unconfigured);
         // The file first: it is the one that needs no channel.
         self.forget_legacy_file();
@@ -890,6 +1006,31 @@ impl AppState {
             state.inner.testing.set(false);
             state.inner.test_result.set(Some(result));
         });
+    }
+
+    /// Whether the settings form names a different server or listener than
+    /// the one the app is playing from: what separates a test of what is
+    /// already connected from a test of something that is not saved yet.
+    ///
+    /// A successful test says the server answered — it does not connect the
+    /// app, and the settings page must not let it look as though it had.
+    pub fn test_would_switch(&self) -> bool {
+        let form = (
+            self.inner.form_server.get().trim().to_owned(),
+            self.inner.form_user.get().trim().to_owned(),
+        );
+        match self.inner.identity.borrow().as_ref() {
+            Some(current) => *current != form,
+            None => true,
+        }
+    }
+
+    /// The server the app is connected to, as an address without its scheme:
+    /// the settings page says which one it is on.
+    pub fn connected_host(&self) -> Option<String> {
+        let identity = self.inner.identity.borrow();
+        let (server, _) = identity.as_ref()?;
+        Some(address_of(server))
     }
 
     // ── the settings form ─────────────────────────────────────────────────
@@ -1015,7 +1156,11 @@ impl AppState {
                 Ok(detail) => PlaylistState::Loaded(Rc::new(detail)),
                 Err(_) => PlaylistState::Failed,
             };
-            state.inner.playlist.set(next);
+            // A playlist opened on one server must not land on another's
+            // page, nor on a page the listener has already left.
+            if state.inner.route.get() == Route::Playlist(playlist_id) {
+                state.inner.playlist.set(next);
+            }
         });
     }
 
@@ -1238,6 +1383,12 @@ impl AppState {
             self.inner.lyrics.set(LyricsState::None);
             return;
         };
+        // A lyric sheet is fetched on the engine's own task; without an engine
+        // (a unit test) there is nothing to fetch it on.
+        if nsh_core::element::try_os().is_none() {
+            self.inner.lyrics.set(LyricsState::None);
+            return;
+        }
         self.inner.lyrics.set(LyricsState::Loading);
         let state = self.clone();
         let id = current.id.0.clone();
@@ -1478,7 +1629,11 @@ impl AppState {
                 Ok(detail) => AlbumState::Loaded(Rc::new(detail)),
                 Err(_) => AlbumState::Failed,
             };
-            state.inner.album.set(next);
+            // The page it was asked for, or nothing: an album of the server
+            // the listener just left must not land on the new one's screen.
+            if state.inner.route.get() == Route::Album(album_id) {
+                state.inner.album.set(next);
+            }
         });
     }
 
@@ -1516,10 +1671,11 @@ impl AppState {
         let Some(api) = self.inner.api.borrow().clone() else {
             return;
         };
+        let generation = self.inner.generation.get();
         let state = self.clone();
         app_task(async move {
             let info = api.ping().await.unwrap_or_default();
-            state.load_library(api, info).await;
+            state.load_library(api, info, generation).await;
         });
     }
 
@@ -1958,6 +2114,19 @@ fn describe(info: &ServerInfo) -> String {
     }
 }
 
+/// A server address as the settings page names it: the listener's own
+/// `host:port`, without the scheme they did not have to think about. Only
+/// the settings page ever shows it — no other screen names an address.
+fn address_of(server: &str) -> String {
+    let trimmed = server.trim().trim_end_matches('/');
+    for scheme in ["https://", "http://"] {
+        if trimmed.len() >= scheme.len() && trimmed[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            return trimmed[scheme.len()..].to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Which of the quiet sentences a failed request earns.
 fn connection_state_of(error: &SonustError) -> ConnectionState {
     match error.kind() {
@@ -2298,6 +2467,144 @@ mod tests {
             assert_eq!(state.form_user(), "");
             assert_eq!(state.form_key(), "");
             assert_eq!(state.connection(), ConnectionState::Unconfigured);
+        });
+    }
+
+    // ── moving to another server ──────────────────────────────────────────
+
+    fn connection(server: &str, key: &str) -> Connection {
+        Connection {
+            server: server.to_owned(),
+            user: "admin".to_owned(),
+            api_key: key.to_owned(),
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn moving_to_another_server_takes_the_old_library_and_the_old_queue_away() {
+        with_runtime(|| {
+            let state = AppState::new();
+            // The first connection is where the app starts: nothing to undo.
+            state.connect(connection("http://10.0.0.1:4533", "one"));
+            let library = mock::library();
+            state.apply_library(library.clone(), state.inner.generation.get());
+            state.set_starred(&library.songs[0].id.0, true);
+            state.enqueue(&library.songs[0]);
+
+            assert!(!state.library().is_empty());
+            assert!(!state.songs_ordered().is_empty());
+            assert!(state.is_starred(&library.songs[0].id.0));
+            assert_eq!(state.queue_snapshot().len(), 1);
+            assert!(state.now().is_some());
+
+            // Another server: the screens have nothing from the first one,
+            // on the very call that starts the connection — not when the new
+            // one answers.
+            state.connect(connection("https://music.example", "two"));
+            assert!(state.library().is_empty());
+            assert!(state.songs_ordered().is_empty());
+            assert!(!state.is_starred(&library.songs[0].id.0), "stars of it too");
+            assert_eq!(state.now(), None);
+            assert_eq!(state.queue_snapshot().len(), 0);
+            assert!(!state.mini_visible(), "no empty bar behind the old one");
+            assert_eq!(state.connection(), ConnectionState::Connecting);
+            assert_eq!(state.connected_host().as_deref(), Some("music.example"));
+        });
+    }
+
+    #[test]
+    fn a_new_credential_for_the_same_server_leaves_the_queue_alone() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.connect(connection("http://10.0.0.1:4533", "one"));
+            let library = mock::library();
+            state.enqueue(&library.songs[0]);
+            assert_eq!(state.queue_snapshot().len(), 1);
+
+            // Same server, same listener, a new key: the queue is that
+            // server's music still, so it is not thrown away.
+            state.connect(connection("http://10.0.0.1:4533", "two"));
+            assert_eq!(state.queue_snapshot().len(), 1);
+            assert_eq!(
+                state.now().map(|now| now.id),
+                Some(library.songs[0].id.0.clone())
+            );
+            assert!(state.library().is_empty(), "read again for the new key");
+        });
+    }
+
+    #[test]
+    fn a_library_that_arrives_after_the_listener_moved_on_is_dropped() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.connect(connection("http://10.0.0.1:4533", "one"));
+            let old = state.inner.generation.get();
+            state.connect(connection("https://music.example", "two"));
+            let new = state.inner.generation.get();
+            assert_ne!(old, new);
+            assert!(state.is_stale(old));
+            assert!(!state.is_stale(new));
+
+            // The first server's library turns up late: it is not put on the
+            // screens of the server the listener is on now.
+            assert!(!state.apply_library(mock::library(), old));
+            assert!(state.library().is_empty());
+            assert!(state.songs_ordered().is_empty());
+
+            // The connection the app is on now still lands.
+            assert!(state.apply_library(mock::library(), new));
+            assert!(!state.library().is_empty());
+            assert!(!state.songs_ordered().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_test_of_an_unsaved_server_says_it_has_not_switched() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.set_server("http://10.0.0.1:4533");
+            state.set_user("admin");
+            state.set_key("one");
+            state.connect(state.form_connection());
+            assert!(!state.test_would_switch(), "the form is what is saved");
+
+            // The listener types another server, tests it, and has not saved:
+            // the app is still on the first one, and the page has to say so.
+            state.set_server("https://music.example");
+            assert!(state.test_would_switch());
+            assert_eq!(state.connected_host().as_deref(), Some("10.0.0.1:4533"));
+
+            // Another listener on the same server is a different library too.
+            state.set_server("http://10.0.0.1:4533");
+            state.set_user("someone-else");
+            assert!(state.test_would_switch());
+        });
+    }
+
+    #[test]
+    fn an_address_is_named_without_its_scheme() {
+        assert_eq!(address_of("http://10.0.0.1:4533"), "10.0.0.1:4533");
+        assert_eq!(address_of("https://music.example/"), "music.example");
+        assert_eq!(address_of("HTTPS://Music.Example"), "Music.Example");
+        assert_eq!(address_of("music.example"), "music.example");
+        assert_eq!(address_of("  http://a.b  "), "a.b");
+    }
+
+    #[test]
+    fn forgetting_the_connection_takes_its_queue_away_too() {
+        with_runtime(|| {
+            let state = AppState::new();
+            state.connect(connection("http://10.0.0.1:4533", "one"));
+            let library = mock::library();
+            state.enqueue(&library.songs[0]);
+            assert!(state.now().is_some());
+
+            state.forget_connection();
+            assert_eq!(state.now(), None);
+            assert_eq!(state.queue_snapshot().len(), 0);
+            assert!(!state.mini_visible());
+            assert_eq!(state.connected_host(), None);
         });
     }
 }

@@ -27,7 +27,7 @@ use crate::state::{
 use crate::theme::{radius, sleeve};
 use crate::widgets::{
     album_row, cover, cover_fill, empty_state, field, ghost_pill, icon_button, page_head, pill,
-    row_action, section, shade, shelf_card, star_action, status_line, track_row,
+    row_action, section, shade, shade_of, shelf_card, star_action, status_line, track_row,
 };
 
 /// The two quiet actions of a track row: star it, and add it to the queue.
@@ -36,20 +36,39 @@ use crate::widgets::{
 /// rolled back when the server refuses); the queue add is the reducer's. Both
 /// only ask; neither decides anything here.
 fn track_actions(state: &AppState, track: &sleeve_core::Track) -> Vec<AnyElement> {
+    let held = track.clone();
+    track_actions_of(state, move || Some(held.clone()))
+}
+
+/// The same two actions for a row of a recycled list, whose track is read
+/// from the cell's current position: the star's mark and what the buttons act
+/// on follow the row the cell holds now.
+fn track_actions_of(
+    state: &AppState,
+    track_at: impl Fn() -> Option<sleeve_core::Track> + 'static,
+) -> Vec<AnyElement> {
+    let track_at = Rc::new(track_at);
     let starred = {
         let state = state.clone();
-        let id = track.id.0.clone();
-        move || state.is_starred(&id)
+        let track_at = Rc::clone(&track_at);
+        move || track_at().is_some_and(|track| state.is_starred(&track.id.0))
     };
     let star = {
         let state = state.clone();
-        let track = track.clone();
-        move || state.toggle_star(&track)
+        let track_at = Rc::clone(&track_at);
+        move || {
+            if let Some(track) = track_at() {
+                state.toggle_star(&track);
+            }
+        }
     };
     let queue = {
         let state = state.clone();
-        let track = track.clone();
-        move || state.enqueue(&track)
+        move || {
+            if let Some(track) = track_at() {
+                state.enqueue(&track);
+            }
+        }
     };
     vec![
         star_action(starred, star).into_element(),
@@ -718,38 +737,87 @@ fn songs(state: AppState) -> impl IntoElement {
                     let state = state.clone();
                     move || state.songs_ordered().len()
                 };
+                // The rows' identities: a cell keeps its place by the track
+                // it holds, so a library read again is new rows, not the old
+                // ones with their cells.
+                let for_keys = state.clone();
                 list(count, move |at| {
                     let state = state.clone();
-                    let index = at.index();
-                    let Some(track) = state.songs_ordered().get(index).cloned() else {
-                        return view().into_element();
+                    // A list recycles its cells, and the library is read
+                    // again in place when the listener saves another server
+                    // or refreshes: every word and every action here reads
+                    // the track at the cell's *current* position, never the
+                    // one that stood there when the cell was made.
+                    let track_at = {
+                        let state = state.clone();
+                        move || state.songs_ordered().get(at.index()).cloned()
                     };
                     let press = {
                         let state = state.clone();
                         // The queue is the list as it is shown: what plays
                         // after this row is the next row down the screen.
-                        move || state.play_tracks((*state.songs_ordered()).clone(), index)
+                        move || state.play_tracks((*state.songs_ordered()).clone(), at.index())
                     };
                     let playing = {
                         let state = state.clone();
-                        let id = track.id.0.clone();
+                        let track_at = track_at.clone();
                         move || {
-                            state.playing() && state.now().map(|now| now.id == id).unwrap_or(false)
+                            state.playing()
+                                && track_at().is_some_and(|track| {
+                                    state.now().map(|now| now.id) == Some(track.id.0)
+                                })
                         }
                     };
-                    let actions = track_actions(&state, &track);
+                    let actions = track_actions_of(&state, track_at.clone());
                     track_row(
-                        art(state.clone(), track.cover_id.clone(), 120),
-                        track.mark(),
-                        shade(track.album_id.0.len()),
-                        track.title.clone(),
-                        format!("{} · {}", track.artist, track.album),
-                        duration(track.duration_secs as f32),
+                        art_of(state.clone(), 120, {
+                            let track_at = track_at.clone();
+                            move || track_at().and_then(|track| track.cover_id)
+                        }),
+                        {
+                            let track_at = track_at.clone();
+                            move || track_at().map(|track| track.mark()).unwrap_or_default()
+                        },
+                        {
+                            let track_at = track_at.clone();
+                            move || {
+                                shade_of(
+                                    track_at().map(|track| track.album_id.0.len()).unwrap_or(0),
+                                )
+                            }
+                        },
+                        {
+                            let track_at = track_at.clone();
+                            move || track_at().map(|track| track.title).unwrap_or_default()
+                        },
+                        {
+                            let track_at = track_at.clone();
+                            move || {
+                                track_at()
+                                    .map(|track| format!("{} · {}", track.artist, track.album))
+                                    .unwrap_or_default()
+                            }
+                        },
+                        {
+                            let track_at = track_at.clone();
+                            move || {
+                                duration(
+                                    track_at().map(|track| track.duration_secs).unwrap_or(0) as f32
+                                )
+                            }
+                        },
                         playing,
                         press,
                         actions,
                     )
                     .into_element()
+                })
+                .key_at(move |index| {
+                    for_keys
+                        .songs_ordered()
+                        .get(index)
+                        .map(|track| track.id.0.clone())
+                        .unwrap_or_default()
                 })
                 .estimated_item_size(px(62.0))
                 .scrollbar(false)
@@ -765,16 +833,24 @@ fn albums(state: AppState) -> impl IntoElement {
         let state = state.clone();
         move || state.library().albums.len()
     };
+    let for_keys = state.clone();
     list(count, move |at| {
         let state = state.clone();
-        let index = at.index();
-        let Some(album) = state.library().albums.get(index).cloned() else {
-            return view().into_element();
+        // As in 歌曲: the cell is recycled and the library replaced in place,
+        // so the sleeve and its two lines read the album at the cell's
+        // current position.
+        let album_at = {
+            let state = state.clone();
+            move || state.library().albums.get(at.index()).cloned()
         };
         let press = {
             let state = state.clone();
-            let id = album.id.0.clone();
-            move || state.open_album(&id)
+            let album_at = album_at.clone();
+            move || {
+                if let Some(album) = album_at() {
+                    state.open_album(&album.id.0);
+                }
+            }
         };
         view()
             .flex_col()
@@ -782,26 +858,46 @@ fn albums(state: AppState) -> impl IntoElement {
             .on_press(press)
             .active(|s| s.opacity(0.7))
             .child(cover_fill(
-                art(state.clone(), album.cover_id.clone(), 320),
-                album.mark(),
-                shade(index),
+                art_of(state.clone(), 320, {
+                    let album_at = album_at.clone();
+                    move || album_at().and_then(|album| album.cover_id)
+                }),
+                {
+                    let album_at = album_at.clone();
+                    move || album_at().map(|album| album.mark()).unwrap_or_default()
+                },
+                move || shade_of(at.index()),
             ))
             .child(
-                text(album.title.clone())
-                    .mt_2()
-                    .truncate()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || sleeve().text),
+                text({
+                    let album_at = album_at.clone();
+                    move || album_at().map(|album| album.title).unwrap_or_default()
+                })
+                .mt_2()
+                .truncate()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || sleeve().text),
             )
             .child(
-                text(album.artist.clone())
-                    .mt_0p5()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(move || sleeve().muted),
+                text({
+                    let album_at = album_at.clone();
+                    move || album_at().map(|album| album.artist).unwrap_or_default()
+                })
+                .mt_0p5()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(move || sleeve().muted),
             )
             .into_element()
+    })
+    .key_at(move |index| {
+        for_keys
+            .library()
+            .albums
+            .get(index)
+            .map(|album| album.id.0.clone())
+            .unwrap_or_default()
     })
     .estimated_item_size(px(212.0))
     .columns(2)
@@ -1814,7 +1910,19 @@ pub fn settings(state: AppState) -> impl IntoElement {
                                     let state = state.clone();
                                     move || {
                                         let (sentence, warning) = match state.test_result() {
-                                            Some(TestResult::Ok) => ("连接正常", false),
+                                            // A test says the server answered, and
+                                            // nothing more: it does not connect the
+                                            // app, and the line must not let it look
+                                            // as though it had.
+                                            Some(TestResult::Ok) => {
+                                                if state.connection().is_connected()
+                                                    && state.test_would_switch()
+                                                {
+                                                    ("连接正常 · 还没切换，按「保存并连接」", false)
+                                                } else {
+                                                    ("连接正常", false)
+                                                }
+                                            }
                                             Some(TestResult::Auth) => ("登录信息已失效", true),
                                             _ => ("无法连接服务器", true),
                                         };
@@ -1836,8 +1944,17 @@ pub fn settings(state: AppState) -> impl IntoElement {
                                     ConnectionState::Ready { server } => server,
                                     _ => String::new(),
                                 };
+                                // Which server, as well as which program: the
+                                // same Sonust answers from two libraries, and
+                                // the settings page is where the address lives.
+                                let host = state.connected_host().unwrap_or_default();
+                                let line = if host.is_empty() {
+                                    format!("已连接 · {server}")
+                                } else {
+                                    format!("已连接 · {host} · {server}")
+                                };
                                 view().pt_5().child(
-                                    text(format!("已连接 · {server}"))
+                                    text(line)
                                         .text_size(px(13.0))
                                         .text_color(move || sleeve().muted),
                                 )

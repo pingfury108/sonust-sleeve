@@ -123,6 +123,45 @@ impl<T: Transport> Client<T> {
         .and_then(|body| parse::search(&body))
     }
 
+    /// One `search3` page: how many of each kind to ask for, and where each
+    /// list starts. The offsets are what make a library larger than one page
+    /// readable at all.
+    pub fn search_page(
+        &self,
+        query: &str,
+        page: crate::paging::Page,
+    ) -> Result<SearchResults, SonustError> {
+        let songs = page.songs.to_string();
+        let albums = page.albums.to_string();
+        let artists = page.artists.to_string();
+        let song_offset = page.song_offset.to_string();
+        let album_offset = page.album_offset.to_string();
+        let artist_offset = page.artist_offset.to_string();
+        self.get_json(
+            "search3",
+            &[
+                ("query", query),
+                ("songCount", &songs),
+                ("songOffset", &song_offset),
+                ("albumCount", &albums),
+                ("albumOffset", &album_offset),
+                ("artistCount", &artists),
+                ("artistOffset", &artist_offset),
+            ],
+        )
+        .and_then(|body| parse::search(&body))
+    }
+
+    /// `search3` read page by page until the server runs out: the whole
+    /// library, however many pages it takes.
+    ///
+    /// The rule for when to stop — an empty page, or a page that brought
+    /// nothing new because the server does not take an offset — lives in
+    /// [`crate::paging`], which the app's own client walks too.
+    pub fn search_all(&self, query: &str) -> Result<SearchResults, SonustError> {
+        crate::paging::walk(|page| self.search_page(query, page))
+    }
+
     /// `getAlbum`: one album with its tracks.
     pub fn album(&self, album_id: &str) -> Result<AlbumDetail, SonustError> {
         self.get_json("getAlbum", &[("id", album_id)])

@@ -23,10 +23,12 @@ pub mod client;
 pub mod error;
 pub mod http;
 pub mod md5;
+pub mod paging;
 pub mod parse;
 pub mod target;
 
 pub use client::{AlbumList, Client, StdHttp, Transport};
 pub use error::{Kind, SonustError};
+pub use paging::{MAX_PAGES, PAGE, Page, Pager, stop_or_fail, walk};
 pub use parse::{ServerInfo, album, album_list, ping, search, song};
 pub use target::{Secret, Target, normalize_server};

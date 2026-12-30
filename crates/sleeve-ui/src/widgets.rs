@@ -104,12 +104,16 @@ pub fn cover_fill(
 /// The sleeve's other shade, alternating so a list of covers reads as a
 /// shelf rather than a block.
 pub fn shade(index: usize) -> impl Fn() -> AdaptiveColor + 'static {
-    move || {
-        if index % 2 == 0 {
-            sleeve().art_a
-        } else {
-            sleeve().art_b
-        }
+    move || shade_of(index)
+}
+
+/// Which of the two shades row `index` takes, read where the row is drawn: a
+/// recycled cell asks for the shade of the row it holds now.
+pub fn shade_of(index: usize) -> AdaptiveColor {
+    if index % 2 == 0 {
+        sleeve().art_a
+    } else {
+        sleeve().art_b
     }
 }
 

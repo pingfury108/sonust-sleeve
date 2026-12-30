@@ -22,7 +22,10 @@ use nsh_core::prelude::*;
 use sleeve_core::{
     Album, AlbumDetail, Library, Lyrics, Playlist, PlaylistDetail, SearchResults, Track,
 };
-use sleeve_sonust::{AlbumList, Client, Kind, ServerInfo, SonustError, StdHttp, Target, parse};
+use sleeve_sonust::{
+    AlbumList, Client, Kind, Page, Pager, ServerInfo, SonustError, StdHttp, Target, parse,
+    stop_or_fail,
+};
 
 /// How the app reaches its server.
 #[derive(Clone)]
@@ -144,6 +147,63 @@ impl Api {
         parse::search(&body)
     }
 
+    /// One `search3` page: how many of each kind, and where each list starts.
+    pub async fn search_page(&self, query: &str, page: Page) -> Result<SearchResults, SonustError> {
+        if let Wire::Plain(client) = &self.wire {
+            let client = client.clone();
+            let query = query.to_owned();
+            return blocking(move || client.search_page(&query, page))
+                .await
+                .unwrap_or_else(|_| stopped());
+        }
+        let songs = page.songs.to_string();
+        let albums = page.albums.to_string();
+        let artists = page.artists.to_string();
+        let song_offset = page.song_offset.to_string();
+        let album_offset = page.album_offset.to_string();
+        let artist_offset = page.artist_offset.to_string();
+        let body = self
+            .get(
+                "search3",
+                &[
+                    ("query", query),
+                    ("songCount", &songs),
+                    ("songOffset", &song_offset),
+                    ("albumCount", &albums),
+                    ("albumOffset", &album_offset),
+                    ("artistCount", &artists),
+                    ("artistOffset", &artist_offset),
+                ],
+            )
+            .await?;
+        parse::search(&body)
+    }
+
+    /// `search3` read page by page until the server runs out, so a library
+    /// larger than one page comes back whole. The rule for turning the pages
+    /// is [`Pager`]; a page that fails after the first ends the walk with the
+    /// pages already read rather than emptying the screen.
+    pub async fn search_all(&self, query: &str) -> Result<SearchResults, SonustError> {
+        let mut pager = Pager::new();
+        while let Some(page) = pager.next_page() {
+            match self.search_page(query, page).await {
+                Ok(answer) => pager.take(answer),
+                Err(error) => {
+                    if let Err(error) = stop_or_fail(&pager, error) {
+                        return Err(error);
+                    }
+                    log::warn!(
+                        "library: page {} could not be read; keeping the {} read so far",
+                        pager.pages(),
+                        pager.pages() - 1
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(pager.into_results())
+    }
+
     /// `getAlbum`: one album and its tracks.
     pub async fn album(&self, album_id: &str) -> Result<AlbumDetail, SonustError> {
         if let Wire::Plain(client) = &self.wire {
@@ -167,7 +227,9 @@ impl Api {
     /// keeping the library off the screen.
     pub async fn library(&self, info: &ServerInfo) -> Result<Library, SonustError> {
         let _ = info;
-        let all = self.search("", 500, 500, 500).await?;
+        // Every page of it: a server answers `search3` at most 500 at a time,
+        // and a library bigger than that is the whole point of the walk.
+        let all = self.search_all("").await?;
         let newest = self.album_list(AlbumList::Newest, 16, 0).await?;
         let recent = self.album_list(AlbumList::Recent, 8, 0).await?;
         let playlists = self.playlists().await.unwrap_or_default();
