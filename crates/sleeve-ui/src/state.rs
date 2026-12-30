@@ -27,7 +27,7 @@ use sleeve_core::{
 use sleeve_sonust::{Kind, Secret, ServerInfo, SonustError, Target};
 use sleeve_store::{CONNECTION_KEY, Connection, Store, encode};
 
-use crate::api::Api;
+use crate::api::{Api, LIBRARY_TRIES, PING_TRIES, worth_another_try};
 use crate::host;
 use crate::icons::Icon;
 use crate::media;
@@ -303,6 +303,11 @@ struct Inner {
     group: Signal<LibraryGroup>,
     connection: Signal<ConnectionState>,
     library: Signal<Rc<Library>>,
+    /// Whether the library is being read right now. The screens say so
+    /// instead of showing an empty library as though the server had nothing:
+    /// over a slow link the read takes tens of seconds, and 「曲库里还没有歌曲」
+    /// would be a lie for all of it.
+    library_reading: Signal<bool>,
     /// The library's songs as the 「歌曲」 list shows them: read by pinyin, so
     /// the Chinese titles sit among the Latin ones instead of after them. The
     /// server's own order stays in `library` — albums and playlists draw from
@@ -386,6 +391,7 @@ impl AppState {
                 group: signal(LibraryGroup::Songs),
                 connection: signal(ConnectionState::Unconfigured),
                 library: signal(Rc::new(Library::empty())),
+                library_reading: signal(false),
                 songs_ordered: signal(Rc::new(Vec::new())),
                 search: signal(SearchState::Idle),
                 album: signal(AlbumState::Loading),
@@ -659,6 +665,12 @@ impl AppState {
         self.inner.library.get()
     }
 
+    /// Whether the library is being read right now: the screens say so
+    /// instead of showing an empty one as though the server had nothing.
+    pub fn reading_library(&self) -> bool {
+        self.inner.library_reading.get()
+    }
+
     /// The library's songs in the order the 「歌曲」 list shows them: by
     /// pinyin, so a Chinese title is not exiled to the end of the page. The
     /// list is sorted once when the library loads; a search or an album page
@@ -803,25 +815,46 @@ impl AppState {
         }
         let state = self.clone();
         app_task(async move {
-            match api.ping().await {
-                Ok(info) => {
-                    if state.is_stale(generation) {
-                        return;
+            // The ping is small, but on a surprisingly slow path even it took 14 s
+            // the first time (and 3 s the next); a try that does not come back
+            // is asked for once more before the listener is told the server
+            // cannot be reached.
+            let mut attempt = 1;
+            let info = loop {
+                match api.ping().await {
+                    Ok(info) => break Some(info),
+                    Err(error) => {
+                        if !worth_another_try(&error, attempt, PING_TRIES) {
+                            if state.is_stale(generation) {
+                                return;
+                            }
+                            log::warn!(
+                                "connect: the ping did not answer ({:?}: {})",
+                                error.kind(),
+                                error.detail()
+                            );
+                            state.inner.connection.set(connection_state_of(&error));
+                            break None;
+                        }
+                        log::warn!(
+                            "connect: the ping did not answer (try {attempt} of {PING_TRIES}, \
+                             {:?}); asking once more",
+                            error.kind()
+                        );
+                        attempt += 1;
                     }
-                    let server = describe(&info);
-                    state
-                        .inner
-                        .connection
-                        .set(ConnectionState::Ready { server });
-                    state.load_library(api, info, generation).await;
                 }
-                Err(error) => {
-                    if state.is_stale(generation) {
-                        return;
-                    }
-                    state.inner.connection.set(connection_state_of(&error));
-                }
+            };
+            let Some(info) = info else { return };
+            if state.is_stale(generation) {
+                return;
             }
+            let server = describe(&info);
+            state
+                .inner
+                .connection
+                .set(ConnectionState::Ready { server });
+            state.load_library(api, info, generation).await;
         });
     }
 
@@ -835,6 +868,7 @@ impl AppState {
     /// showed part of the old library.
     fn empty_library(&self) {
         self.inner.library.set(Rc::new(Library::empty()));
+        self.inner.library_reading.set(false);
         self.inner.songs_ordered.set(Rc::new(Vec::new()));
         self.inner.starred.set(Rc::new(BTreeSet::new()));
         self.inner.search.set(SearchState::Idle);
@@ -858,23 +892,90 @@ impl AppState {
         self.carry_out();
     }
 
+    /// Reads the library: `search3` page by page first, and the shelves, the
+    /// playlists and the stars once it is on the screen.
+    ///
+    /// The two parts are read apart on purpose. Over a slow link the whole
+    /// library took 80 s to come back while `search3` alone was 63 s of it,
+    /// and a page that waited for all four extras would show 「曲库里还没有歌曲」
+    /// for the difference. Every part is optional but the library itself: the
+    /// extras empty their list rather than failing the read.
+    ///
+    /// A read that does not come back is asked for once more before the
+    /// screen is told the server cannot be reached: the platform's read
+    /// timeout is 60 s, and a server that answered `ping` can still miss it on
+    /// the biggest page — the same server answered the next try.
     async fn load_library(&self, api: Rc<Api>, info: ServerInfo, generation: u64) {
-        match api.library(&info).await {
-            Ok(library) => {
-                if self.apply_library(library, generation) {
-                    // The server is answering: plays that could not be
-                    // reported earlier are offered to it again.
-                    self.flush_outbox(api).await;
+        let _ = info;
+        self.inner.library_reading.set(true);
+        let mut attempt = 1;
+        let core = loop {
+            match api.library_core().await {
+                Ok(core) => break core,
+                Err(error) => {
+                    if !worth_another_try(&error, attempt, LIBRARY_TRIES) {
+                        if self.is_stale(generation) {
+                            return;
+                        }
+                        log::warn!(
+                            "library: could not be read ({:?}: {})",
+                            error.kind(),
+                            error.detail()
+                        );
+                        // Nothing of the old server stays on the screen
+                        // behind it.
+                        self.empty_library();
+                        self.inner.connection.set(connection_state_of(&error));
+                        return;
+                    }
+                    log::warn!(
+                        "library: the read did not come back (try {attempt} of {LIBRARY_TRIES}, \
+                         {:?}); asking once more",
+                        error.kind()
+                    );
+                    attempt += 1;
                 }
             }
-            Err(error) => {
-                if self.is_stale(generation) {
-                    return;
-                }
-                // Nothing of the old server stays on the screen behind it.
-                self.empty_library();
-                self.inner.connection.set(connection_state_of(&error));
-            }
+        };
+        if self.is_stale(generation) {
+            return;
+        }
+        // The library itself, on the screens at once.
+        let part = Library {
+            songs: core.songs.clone(),
+            albums: core.albums.clone(),
+            artists: core.artists.clone(),
+            recent: Vec::new(),
+            newest: Vec::new(),
+            playlists: Vec::new(),
+            starred: Vec::new(),
+        };
+        self.apply_library(part, generation);
+
+        let side = api.beside_library().await;
+        if self.is_stale(generation) {
+            return;
+        }
+        // A server that sends no album in `search3` still names albums in the
+        // shelves: those are what the albums list has to show then.
+        let library = Library {
+            albums: if core.albums.is_empty() {
+                side.newest.clone()
+            } else {
+                core.albums
+            },
+            songs: core.songs,
+            artists: core.artists,
+            recent: side.recent,
+            newest: side.newest,
+            playlists: side.playlists,
+            starred: side.starred,
+        };
+        self.inner.library_reading.set(false);
+        if self.apply_library(library, generation) {
+            // The server is answering: plays that could not be reported
+            // earlier are offered to it again.
+            self.flush_outbox(api).await;
         }
     }
 

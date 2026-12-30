@@ -448,7 +448,13 @@ fn hero_sub(state: AppState) -> String {
             .library()
             .spotlight()
             .map(|album| album.artist.clone())
-            .unwrap_or_else(|| "在曲库里挑一张唱片".to_owned()),
+            .unwrap_or_else(|| {
+                if state.reading_library() {
+                    "正在读取曲库…".to_owned()
+                } else {
+                    "在曲库里挑一张唱片".to_owned()
+                }
+            }),
     }
 }
 
@@ -716,13 +722,24 @@ fn content(state: AppState) -> impl IntoElement {
 /// 歌曲: the library's tracks, virtualized, read by pinyin so a Chinese title
 /// sits where it is read rather than after every Latin one.
 fn songs(state: AppState) -> impl IntoElement {
+    // A library that is still being read is not an empty one: over a slow
+    // link the read takes tens of seconds, and 「曲库里还没有歌曲」 would be a
+    // lie for all of it. Each `when` carries its own bound condition, the way
+    // the rest of the screen reads the state.
+    let reading = {
+        let state = state.clone();
+        move || state.reading_library() && state.songs_ordered().is_empty()
+    };
     let empty = {
         let state = state.clone();
-        move || state.songs_ordered().is_empty()
+        move || !state.reading_library() && state.songs_ordered().is_empty()
     };
     view()
         .flex_1()
         .min_h_0()
+        .child(when(reading, move || {
+            empty_state("正在读取曲库…", "唱片有点多，稍等一下就好。")
+        }))
         .child(when(empty, move || {
             empty_state("曲库里还没有歌曲", "把音乐交给 Sonust，它会自己扫进来。")
         }))

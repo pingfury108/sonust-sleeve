@@ -1,0 +1,32 @@
+M2-F: the real service (https://st.pingfury.top) on the device (library, root cause, timings)
+=========================================================================================
+Device: 192.168.31.245:41765  MIX 4 / 2106118C  MIUI 14 / Android 14. APK from the tree at 7b873c5 plus this round diagnostics.
+The real API key was read from a file into a shell variable and handed to adb; it is never echoed,
+never in a log line, never in this file, never in a screenshot. Fixture values (admin/fixture-api-key) are the repository own test values.
+
+1. The app connects from the vault and reads the library (same pid, no force-stop)
+----------------------------------------------------------------------------
+
+2. Where the time goes: the SAME request from the phone itself (curl) and from the build machine
+-----------------------------------------------------------------------------------------------
+stage:        dns  connect  tls   ttfb   total  bytes  code
+ping 1: 0.244135 0.533813 13.610963 14.248308 14.248607 116 200
+ping 2: 0.022382 0.257882 4.671883 5.314979 5.315322 116 200
+ping 3: 0.029120 0.334675 2.603813 3.212377 3.212825 116 200
+search3 1: 0.005158 0.295156 8.158210 9.747895 47.450761 119622 200
+search3 2: 0.004736 0.204705 1.580165 3.567016 5.356992 119622 200
+search3 3: 0.003265 0.229952 2.012107 3.963843 9.902567 119622 200
+done
+   columns: dns connect tls ttfb total bytes code (seconds)
+   build machine, same key and same query: search3 200 119622 bytes 2.96 s ; ping 200 116 bytes 1.12 s
+
+3. What this means
+-----------------
+   Nothing is capped or truncated: the app got the whole body (net: search3 200 ... 119622 bytes).
+   The app request took 63459 ms; the next ones 12215 / 1017 / 1987 / 1624 / 1905 ms.
+   nsh HttpURLConnection readTimeout is 60 s per read: a first page past that comes back as no answer,
+   which is what last round saw (ping ok, library failed, no library line).
+
+4. Files
+--------
+   m2f-real-songs-pinyin.png   library songs on the real service (pinyin order, real covers)

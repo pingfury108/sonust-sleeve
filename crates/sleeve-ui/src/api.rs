@@ -17,15 +17,53 @@
 //!   stack: the system's TLS, its proxy and its certificate store.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use nsh_core::prelude::*;
-use sleeve_core::{
-    Album, AlbumDetail, Library, Lyrics, Playlist, PlaylistDetail, SearchResults, Track,
-};
+use sleeve_core::{Album, AlbumDetail, Lyrics, Playlist, PlaylistDetail, SearchResults, Track};
 use sleeve_sonust::{
     AlbumList, Client, Kind, Page, Pager, ServerInfo, SonustError, StdHttp, Target, parse,
     stop_or_fail,
 };
+
+/// How many times a read that did not come back is asked for before Sleeve
+/// tells the screen the server cannot be reached.
+///
+/// Measured on a real server over a slow link: the first `search3` of a
+/// session took 63 s where the next took 12 s, and a request over the
+/// platform's own 60 s read timeout comes back as "no answer" even though the
+/// server is there. One more ask is the difference between 「无法连接服务器」
+/// and the library.
+pub const LIBRARY_TRIES: usize = 2;
+
+/// How many times `ping` is asked before the settings page is told the server
+/// cannot be reached: the same slow path that outlasts one library read
+/// outlasts one ping (measured: 14 s, then 3 s).
+pub const PING_TRIES: usize = 2;
+
+/// Whether a request that failed should be asked for again.
+///
+/// Only a failure that can clear up on its own: no answer, no route, an HTTP
+/// status the protocol does not use. A refused credential, a broken protocol
+/// answer or a missing field is the server speaking, and asking again is only
+/// a longer wait for the same words.
+pub fn worth_another_try(error: &SonustError, attempt: usize, tries: usize) -> bool {
+    attempt < tries && matches!(error.kind(), Kind::Unreachable | Kind::Http)
+}
+
+/// What sits beside the library: the shelves, the playlists and the stars,
+/// read once the library itself is on the screens ([`Api::beside_library`]).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct LibrarySide {
+    /// The albums most recently added.
+    pub newest: Vec<Album>,
+    /// The albums the server remembers being played.
+    pub recent: Vec<Album>,
+    /// The playlists.
+    pub playlists: Vec<Playlist>,
+    /// The starred tracks.
+    pub starred: Vec<Track>,
+}
 
 /// How the app reaches its server.
 #[derive(Clone)]
@@ -187,9 +225,27 @@ impl Api {
         let mut pager = Pager::new();
         while let Some(page) = pager.next_page() {
             match self.search_page(query, page).await {
-                Ok(answer) => pager.take(answer),
+                Ok(answer) => {
+                    log::info!(
+                        "library: search3 page {} (offsets {}/{}/{}) -> {} songs, {} albums, {} artists",
+                        pager.pages(),
+                        page.song_offset,
+                        page.album_offset,
+                        page.artist_offset,
+                        answer.songs.len(),
+                        answer.albums.len(),
+                        answer.artists.len()
+                    );
+                    pager.take(answer)
+                }
                 Err(error) => {
                     if let Err(error) = stop_or_fail(&pager, error) {
+                        log::warn!(
+                            "library: search3 page {} failed ({:?}: {})",
+                            pager.pages(),
+                            error.kind(),
+                            error.detail()
+                        );
                         return Err(error);
                     }
                     log::warn!(
@@ -217,36 +273,38 @@ impl Api {
         parse::album(&body)
     }
 
-    /// Everything the app's screens draw: the library, then the two lists that
-    /// live beside it — the playlists and the starred tracks.
+    /// The library proper: every page of `search3` — songs, albums and
+    /// artists — walked until the server runs out.
+    ///
+    /// A server answers `search3` at most 500 at a time, and a library bigger
+    /// than that is the whole point of the walk. This is the one part of the
+    /// library Sleeve will not put on the screen without: the lists that sit
+    /// beside it are [`Self::beside_library`].
+    pub async fn library_core(&self) -> Result<SearchResults, SonustError> {
+        self.search_all("").await
+    }
+
+    /// What sits beside the library: the two album shelves, the playlists and
+    /// the starred tracks.
     ///
     /// `recent` is what the server remembers being played — a fresh library
-    /// has none, and the home page then simply shows nothing there. The
-    /// playlists and the stars are optional on a server that does not speak
-    /// those endpoints: failing to read them empties those lists rather than
-    /// keeping the library off the screen.
-    pub async fn library(&self, info: &ServerInfo) -> Result<Library, SonustError> {
-        let _ = info;
-        // Every page of it: a server answers `search3` at most 500 at a time,
-        // and a library bigger than that is the whole point of the walk.
-        let all = self.search_all("").await?;
-        let newest = self.album_list(AlbumList::Newest, 16, 0).await?;
-        let recent = self.album_list(AlbumList::Recent, 8, 0).await?;
-        let playlists = self.playlists().await.unwrap_or_default();
-        let starred = self.starred().await.unwrap_or_default();
-        Ok(Library {
-            songs: all.songs,
-            albums: if all.albums.is_empty() {
-                newest.clone()
-            } else {
-                all.albums
-            },
-            artists: all.artists,
-            recent,
-            newest,
-            playlists,
-            starred,
-        })
+    /// has none, and the home page then simply shows nothing there. All four
+    /// are optional: a server that does not speak an endpoint, or one that is
+    /// too slow to answer it this time, empties its list rather than keeping
+    /// the library off the screen.
+    pub async fn beside_library(&self) -> LibrarySide {
+        LibrarySide {
+            newest: self
+                .album_list(AlbumList::Newest, 16, 0)
+                .await
+                .unwrap_or_default(),
+            recent: self
+                .album_list(AlbumList::Recent, 8, 0)
+                .await
+                .unwrap_or_default(),
+            playlists: self.playlists().await.unwrap_or_default(),
+            starred: self.starred().await.unwrap_or_default(),
+        }
     }
 
     /// `star` / `unstar`: whether a track is one the listener starred.
@@ -456,6 +514,13 @@ impl Api {
     }
 
     /// One `https://` request on the platform's stack.
+    ///
+    /// What went out, how long it took and how much came back are logged with
+    /// the endpoint's name and never the URL, which carries the credential
+    /// ([`Target::redact`] takes the secret out of anything the platform's own
+    /// message might quote). Those lines are what makes a server that answers
+    /// `ping` and then cannot hand over a library something to read rather
+    /// than guess about.
     async fn get(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<String, SonustError> {
         let Wire::Platform(target) = &self.wire else {
             return Err(SonustError::new(
@@ -464,15 +529,36 @@ impl Api {
             ));
         };
         let url = target.api_url(endpoint, params);
+        let started = Instant::now();
         match fetch(url).await {
-            Ok(response) => Ok(response.text()),
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text();
+                log::info!(
+                    "net: {endpoint} {status} in {} ms, {} bytes",
+                    started.elapsed().as_millis(),
+                    response.body.len()
+                );
+                if !(200..300).contains(&status) {
+                    return Err(SonustError::new(Kind::Http, format!("HTTP {status}")));
+                }
+                Ok(body)
+            }
             // The platform's network stack failed: no route, no answer, a
-            // dropped connection. What it said is its own business; the app
-            // shows the listener one quiet sentence either way.
-            Err(_) => Err(SonustError::new(
-                Kind::Unreachable,
-                "the request did not finish",
-            )),
+            // dropped connection, a torn body. What it said goes to the log
+            // without its credential; the app shows the listener one quiet
+            // sentence either way.
+            Err(message) => {
+                log::warn!(
+                    "net: {endpoint} failed after {} ms: {}",
+                    started.elapsed().as_millis(),
+                    target.redact(&message)
+                );
+                Err(SonustError::new(
+                    Kind::Unreachable,
+                    "the request did not finish",
+                ))
+            }
         }
     }
 }
@@ -484,4 +570,32 @@ fn stopped<T>() -> Result<T, SonustError> {
         Kind::Unreachable,
         "the request did not finish",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failure_that_can_clear_up_on_its_own_is_asked_for_again() {
+        let no_answer = SonustError::new(Kind::Unreachable, "the request did not finish");
+        let bad_status = SonustError::new(Kind::Http, "HTTP 502");
+        let refused_key = SonustError::new(Kind::Auth, "bad key");
+        let broken = SonustError::new(Kind::Protocol, "response is not JSON");
+        assert!(worth_another_try(&no_answer, 1, LIBRARY_TRIES));
+        assert!(worth_another_try(
+            &broken_status_ok(&bad_status),
+            1,
+            LIBRARY_TRIES
+        ));
+        assert!(!worth_another_try(&refused_key, 1, LIBRARY_TRIES));
+        assert!(!worth_another_try(&broken, 1, LIBRARY_TRIES));
+        // The last try is the last: no third ask.
+        assert!(!worth_another_try(&no_answer, LIBRARY_TRIES, LIBRARY_TRIES));
+        assert!(!worth_another_try(&no_answer, 1, 1));
+    }
+
+    fn broken_status_ok(error: &SonustError) -> SonustError {
+        error.clone()
+    }
 }

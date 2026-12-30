@@ -123,6 +123,29 @@ impl Target {
         self.api_url("stream", &[("id", song_id), ("format", STREAM_FORMAT)])
     }
 
+    /// `text` with the credentials taken out, for a log line.
+    ///
+    /// A transport's own error message may quote the request it failed on,
+    /// and a request's query carries the API key (or the token and salt). So:
+    /// the secret's own value becomes `***`, and any URL in the text loses its
+    /// query, keeping the address only — never the credential.
+    pub fn redact(&self, text: &str) -> String {
+        let secret = match &self.secret {
+            Secret::ApiKey(value) | Secret::Password(value) => value.trim(),
+        };
+        let mut out = text.to_owned();
+        if !secret.is_empty() {
+            out = out.replace(secret, "***");
+        }
+        out.split(' ')
+            .map(|word| match word.split_once('?') {
+                Some((address, _)) if word.contains("://") => address.to_owned(),
+                _ => word.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// The key a track's audio is cached under on the phone.
     ///
     /// It is made of the cache revision, a scope for *which* library this is
@@ -434,5 +457,39 @@ mod tests {
             format!("{:?}", Secret::Password("x".to_owned())),
             "Password(***)"
         );
+    }
+
+    #[test]
+    fn a_redacted_message_keeps_the_address_and_loses_the_credential() {
+        let target = Target::new(
+            "https://st.example.com",
+            "admin",
+            Secret::ApiKey("super-secret-key".to_owned()),
+        );
+        // A transport quoting the request it failed on: the address may stay,
+        // the query may not.
+        let url = target.api_url("search3", &[("query", "")]);
+        let quoted = format!("failed to fetch {url}: connection reset");
+        let line = target.redact(&quoted);
+        assert!(!line.contains("super-secret-key"), "{line}");
+        assert!(!line.contains("apiKey"), "{line}");
+        assert!(!line.contains('?'), "{line}");
+        assert!(
+            line.contains("https://st.example.com/rest/search3.view"),
+            "{line}"
+        );
+        assert!(line.ends_with("connection reset"), "{line}");
+
+        // A message naming the secret without a URL at all.
+        let line = target.redact("bad credential super-secret-key");
+        assert_eq!(line, "bad credential ***");
+
+        // An empty secret is not a blank to replace everywhere.
+        let none = Target::new(
+            "https://st.example.com",
+            "admin",
+            Secret::ApiKey(String::new()),
+        );
+        assert_eq!(none.redact("read timed out"), "read timed out");
     }
 }
