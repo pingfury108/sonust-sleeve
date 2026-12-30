@@ -97,6 +97,21 @@ fixture 的明文 HTTP + WAV 上放了二十分钟没事，差别是 HTTPS 与 M
 [`docs/evidence/m2b-cache-run.txt`](docs/evidence/m2b-cache-run.txt) 与
 `docs/evidence/m2b-*.png`。
 
+**第三轮：服务器没有某首歌的 MP3 镜像时会回落成原始 FLAC，现在也能放。** 这台手机的应用内
+`MediaCodec` 不可用（见上），所以 FLAC 同样由 Sleeve 自己解码：`crates/sleeve-ui/src/flac.rs`
+（symphonia 的 FLAC reader+decoder）经 JNI 从宿主自己的缓存流里拉字节，`PcmDataSource.java`
+（原 `Mp3PcmDataSource`）把它变成和 MP3 一样的 PCM/WAV 流；不是 MP3 / FLAC / WAV 的流会被
+明确拒绝，不再透传给会崩进程的解码器。真机结果：fixture 用**真实 FLAC 文件**（真实服务下的
+tr-158，20 713 692 字节）充当「没有镜像的专辑」，播放 `PLAYING(3)`、进度 6343 → 27391 ms、
+`AudioTrack state:started`；真实服务上的 MP3 曲目仍正常（`PLAYING(3)`，进度推进，且连接是从
+Keystore 直接读出来的，本轮没有重新输入凭据）；日志现在会说每个流是什么、是否整首已在手机上
+（`wav, whole on the phone`），**停掉服务器后仍能播放**；设置页「清除缓存」后
+`cache/audio` 从 60931 KB 降到 39 KB；`am kill top.pingfury.sleeve` 不杀带前台服务的进程，
+播放继续并走到下一首。真实服务本身对 26 首探测都是 `206 audio/mpeg`，所以它的回落无法复现，
+由 fixture 构造。仍未验证：无损流里的 seek、512 MiB 淘汰、真实服务的离线重放、锁屏/通知按钮/
+耳机拔出/音频焦点。证据见 [`docs/evidence/m2b3-flac-cache-run.txt`](docs/evidence/m2b3-flac-cache-run.txt)
+与 `docs/evidence/m2b3-*.png`。
+
 ### M0B
 
 真机上实测通过（证据与原始输出在 [docs/evidence/README.md](docs/evidence/README.md)）：

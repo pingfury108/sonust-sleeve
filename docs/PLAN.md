@@ -112,7 +112,8 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 | 弱网缓冲与预取 | `SleevePlayer.java` | 完成：`DefaultLoadControl` min 30 s / max 120 s，起播 2.5 s；Media3 自身的读前（会写进同一份缓存）+ 1 MiB 的下一首预取（当前曲缓冲 ≥ 20 s 才启动，读的是主线程维护的标志位——ExoPlayer 不能跨线程问） |
 | 设置页缓存入口 | `sleeve-ui` + `CacheBridge.java` | 完成：`cache.stats` / `cache.clear`，设置页显示「已缓存 x MB」与「清除缓存」；主界面不显示 |
 | **应用内 MP3 解码** | `crates/sleeve-ui/src/mp3.rs` + `apps/android/…/Mp3.java` | 完成：symphonia 0.6.1（纯 Rust，MPL-2.0）流式解码 Layer III，JNI 进/出（push 字节 / pull 交错 16 位样本），6 个单元测试 + 真实镜像文件解码实测 |
-| **PCM 数据源** | `apps/android/…/Mp3PcmDataSource.java` | 完成：先经缓存嗅探首字节，MP3 就以 WAV 流交给 ExoPlayer（44 字节头，数据长度取曲目时长，来自 `#dm=<ms>` 这个不会被发到服务器的 fragment），边到边解码；非 MP3 透传；seek 直接开到对应的 MP3 字节。缓存里仍然存 MP3，key 不变 |
+| **PCM 数据源** | `apps/android/…/PcmDataSource.java` | 完成：先经缓存嗅探首字节 —— MP3（`ID3`/帧头）与 **FLAC**（`fLaC`）都解成 PCM，当作 WAV 流交给 ExoPlayer（44 字节头；MP3 的数据长度取曲目时长 `#dm=<ms>`，FLAC 取 STREAMINFO 的帧数）；WAV 原样透传；**其余一律 `IOException` 拒绝**，不再交给会崩进程的 MediaCodec。MP3 的 seek 直接开到对应字节，无损流从头解码再丢帧。缓存里仍然存服务器给的 MP3/FLAC，key 不变 |
+| **无损回落（FLAC）解码** | `crates/sleeve-ui/src/flac.rs` + `apps/android/…/Flac.java` | 完成：symphonia 0.6.1 的 FLAC reader+decoder，经 JNI 从宿主自己的缓存流里拉字节（`pcmFeed`），4 个单元测试 |
 | **真机验证（第一轮）** | `docs/evidence/m2b-cache-run.txt` | fixture 缓存写盘 / key 无凭据 / scrobble 通过；真实服务连接、真实曲库与封面、真实 scope 通过；真实曲目播放当时崩（原因见下） |
 | **真机验证（第二轮）** | `docs/evidence/m2b2-real-playback.txt` | **通过**：真实曲目 `PLAYING(3)`、进度 8938 → 31609 → 70676 ms 推进、`AudioTrack` maxAmplitude 17039/32736（有声音）、退到后台仍 PLAYING；缓存里有真实 scope 的 `tr-33` key 与 3 522 560 字节的 MP3（另一段 59 684 字节以 `ID3` 开头）；API Key 在缓存索引/音频/logcat 计数 0；Keystore 与后台播放回归通过 |
 
@@ -128,10 +129,21 @@ MP3 放完。设备上没有任何 vendor MP3 解码器，两个 APEX 版本一�
 125 个 `Java_com_longbridge_nsh_*` 符号。所以这是 ROM 的问题，绕不过去 —— 绕开的办法是**不走
 MediaCodec**：Sleeve 在应用进程里自己解码（见上表）。
 
-**M2-B 剩下的**：真实曲目的缓存命中 / 离线重放（手机上已经有真实 MP3，但没做一次强制复放）；
-服务器回落成无损原始文件时的处理（现在会透传给 MediaCodec，在这台手机上就是崩，应该改成
-解码或明确拒绝）；缓存淘汰到 512 MiB 的行为与「清除缓存」的效果；应用内解码的耗电与 CPU；
-下载与离线（真正的离线列表）。
+**M2-B 第三轮（真机，`docs/evidence/m2b3-flac-cache-run.txt`）**：
+
+| 项 | 结果 |
+|---|---|
+| 无损回落播放（FLAC） | **通过**：fixture 用真实 FLAC 文件（真实服务下的 tr-158，20 713 692 字节）充当「没有 MP3 镜像的专辑」；播放 `PLAYING(3)`、position 6343 → 27391 ms、`AudioTrack state:started`，日志 `stream …:tr-41:mp3: flac, from the network` |
+| 真实服务会不会回落 FLAC | 不会：26 首探测 `format=mp3` 全部 `206 audio/mpeg`；真实回落无法复现，用 fixture 构造 |
+| 真实服务回归 | 通过：Keystore 里的真实连接直接连上（本轮没有再输入凭据），真实曲目 `PLAYING(3)`，position 68530 → 81830 ms |
+| 缓存整首 + 离线重放 | **通过**（fixture）：日志 `wav, whole on the phone`，停掉 fixture 后仍 `PLAYING(3)` |
+| 清除缓存 | **通过**：`du -sk cache/audio` 60931 KB → 39 KB |
+| `am kill`（服务存活） | **通过**：进程未被杀（pid 29110），播放继续并走到下一首 |
+
+**M2-B 剩下的**：无损流里的 seek；缓存淘汰到 512 MiB 的行为（未写满验证）；应用内解码的
+耗电与 CPU；真实服务的离线重放（只验证了 fixture 的整首缓存）；下载与离线（真正的离线列表）；
+锁屏卡片 / 通知栏按钮直接点按 / 耳机拔出 / 音频焦点丢失（仍未验证）；scrobble 待发队列的
+离线重发（仍只有单元测试）。
 
 ### M3 — 打磨
 
@@ -291,9 +303,9 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 
 ## 5. 验收与证据
 
-- 测试：`cargo test --workspace` —— `sleeve-core` 57、`sleeve-fixture` 20、
-  `sleeve-sonust` 38 + 13（对 fixture 的真 HTTP 集成测试，含 M2-A 的 star / 歌单 / 歌词 /
-  scrobble）、`sleeve-store` 11、`sleeve-ui` 19，共 158 项，全部通过；
+- 测试：`cargo test --workspace` —— `sleeve-core` 57、`sleeve-fixture` 22、
+  `sleeve-sonust` 40 + 13（对 fixture 的真 HTTP 集成测试，含 M2-A 的 star / 歌单 / 歌词 /
+  scrobble）、`sleeve-store` 11、`sleeve-ui` 32，共 175 项，全部通过；
   `cargo check --workspace --all-targets` 无警告；`cargo fmt --check` 干净。
 - 构建：`nsh check` 通过；`scripts/android-app.sh` 出 `app-debug.apk` 并装到真机；
   `nsh package --target android --abi arm64-v8a --run` 仍可打包运行（另一条路径）。

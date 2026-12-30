@@ -1,0 +1,154 @@
+M2-B round 3: a lossless fallback plays, the cache is read offline, and the
+cache can be emptied
+======================================================================
+
+Machine: PCW (pfy-pcw), device 192.168.31.245:41765 (MIX 4 / 2106118C,
+1080x2400, MIUI 14 / Android 14, build V816.0.8.0.UKMCNXM).
+Servers: the repository's fixture on http://127.0.0.1:4533 (adb reverse, its own
+throwaway credentials admin / fixture-api-key) and the real server
+https://st.pingfury.top with the API key kept outside the repository (read into
+a shell variable at run time; typed into the settings form with `adb shell
+input text` and never echoed). No key appears in this file: the checks below
+print counts and states, not values. No real credential was written anywhere
+new: the app read the connection it already had from its encrypted store.
+
+1. Build and install
+
+  $ cargo fmt --all --check                       clean
+  $ cargo check --workspace --all-targets         no warnings
+  $ cargo test --workspace                        175 passed
+      sleeve-core 57, sleeve-fixture 22, sleeve-sonust 40 + 13,
+      sleeve-store 11, sleeve-ui 32
+  $ nsh check                                     OK
+  $ scripts/android-app.sh (on PCW)               BUILD SUCCESSFUL
+      apps/android/app/build/outputs/apk/debug/app-debug.apk  37 871 843 bytes
+  $ adb install -r app-debug.apk                  Success
+
+  What the new tests cover: the FLAC decoder (crates/sleeve-ui/src/flac.rs) —
+  the stream's own rate, channels and frame count; a one-second FLAC decoding
+  to exactly 22050 frames of the tone; a WAV and junk refused; a truncated
+  stream ending instead of spinning. The fixture gained a sixth album with no
+  MP3 mirror whose stream answers FLAC, with a test for it.
+
+2. The real server still plays (MP3 path, unchanged)
+
+  The connection in the encrypted store was the real one, so nothing was typed
+  this time: 设置 showed https://st.pingfury.top / admin / masked key, 测试连接
+  -> "✓ 连接正常", 已连接 · Sonust 0.1.0  (Keystore still holds it across the
+  reinstall: the app started, restored the queue from the encrypted snapshot
+  and connected without any credential being entered again).
+
+  Library -> 专辑 -> 郑润泽 -> 播放 (遐想, 4:06):
+    I Sleeve : stream sleeve:v1:e446d95cb16d9e6d:tr-174:mp3: mp3, from the network
+    state=PlaybackState {state=BUFFERING(6), position=68530 ...}
+    state=PlaybackState {state=PLAYING(3), position=75030, buffered position=80430, speed=1.0}
+    state=PlaybackState {state=BUFFERING(6), position=81830 ...}
+    metadata: size=8, description=遐想, 郑润泽, null
+  (the real network on this phone is slow enough to re-buffer; the position
+  advanced 68530 -> 75030 -> 81830 ms and the album row is the amber one)
+
+3. The lossless fallback plays (FLAC, decoded in the app)
+
+  First, what the real server does: 26 tracks of its library were asked for
+  `stream?...&format=mp3` with curl — every one answered `206 audio/mpeg` with
+  an `ID3` head (12 from search3, 14 from getRandomSongs). The real server
+  transcodes on demand, so its own fallback cannot be reproduced there; the
+  fallback is a server that has no mirror.
+
+  So the fixture was started with a **real FLAC file** in the lossless slot:
+
+    $ curl /rest/stream?id=tr-158 ... > /tmp/sleeve-real.flac
+      20 713 692 bytes, starts `66 4c 61 43` (fLaC), STREAMINFO 22.05 kHz stereo
+    $ ./target/release/sleeve-fixture --bind 127.0.0.1:4533 \
+        --lossless-file /tmp/sleeve-real.flac
+    $ adb reverse tcp:4533 tcp:4533
+
+  The fixture's sixth album (Velvet Harbor, tr-41..tr-48) has no MP3 mirror:
+  its `stream?format=mp3` answers the lossless original (audio/flac), exactly
+  as a real server without a mirror does. 搜索 -> "Velvet Harbor" -> andata VI:
+
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-41:mp3: flac, from the network
+    fixture:  GET /rest/stream.view -> 206, 20713682 bytes, Range: bytes=10-20713691
+              GET /rest/stream.view -> 206, 1048576 bytes, Range: bytes=0-1048575
+    state=PlaybackState {state=PLAYING(3), position=6343, buffered position=71400, speed=1.0}
+    metadata: size=10, description=andata VI, 陈绮贞, Velvet Harbor
+    six seconds later:
+    state=PlaybackState {state=PLAYING(3), position=27391, buffered position=71400, speed=1.0}
+
+  Sound, not just a state: `dumpsys audio` shows the track playing through an
+  AudioTrack (there is no MediaCodec in the path — the phone's are unusable,
+  see m2b2-real-playback.txt):
+
+    AudioPlaybackConfiguration piid:41415 deviceId:3 type:android.media.AudioTrack
+    u/pid:10304/29110 state:started attr:AudioAttributes: usage=USAGE_MEDIA
+    content=CONTENT_TYPE_MUSIC ... FormatInfo{... channelMask=0x3, sampleRate=48000}
+
+  The cache key is the same shape as before and holds no credential
+  (`sleeve:v1:c94cafa6249b601a:tr-41:mp3`: revision, the fixture's scope hash,
+  the track id, the format) — the API key never appears in a key, a file name
+  or a log line.
+
+4. The cache is whole and plays with the server gone
+
+  The data source says, per stream, what it is and whether it is already on
+  the phone (the key and a format name: nothing else is logged):
+
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-3:mp3: wav, whole on the phone
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-4:mp3: wav, whole on the phone
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-5:mp3: wav, whole on the phone
+
+  Then the fixture was stopped (`pkill -x sleeve-fixture`; `ss -ltn` shows no
+  listener on 4533) and a cached track played again:
+
+    fixture-down
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-3:mp3: wav, whole on the phone
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-4:mp3: wav, whole on the phone
+    I Sleeve : stream sleeve:v1:c94cafa6249b601a:tr-5:mp3: wav, whole on the phone
+    state=PlaybackState {state=PLAYING(3), position=6309, buffered position=30000, speed=1.0}
+
+  i.e. PLAYING, position moving, the whole 30 s of the track buffered, and no
+  server to read it from.  (What was cached here is the fixture's 30 s WAV;
+  the same data source and cache serve the 20 MB FLAC of §3, which was read
+  through them.)
+
+5. Emptying the cache
+
+  Settings page, before: "已缓存 59.3 MB" next to 清除缓存
+    $ adb shell run-as top.pingfury.sleeve du -sk cache/audio
+      60931 cache/audio
+  tap 清除缓存 (453, 2155):
+    $ adb shell run-as top.pingfury.sleeve du -sk cache/audio
+      39 cache/audio
+  (the folder keeps its index and lock files; every cached track is gone)
+
+6. `am kill` with the playback service alive
+
+  Home key, then `adb shell am kill top.pingfury.sleeve`:
+    pid after am kill: 29110          (the process was not killed)
+    state=PlaybackState {state=PLAYING(3), position=340, buffered position=30000,
+      speed=1.0, ... active item id=1}
+  The foreground playback service keeps the process out of the killed set, so
+  the music carried on and the queue moved to its next track (active item 1).
+  Re-opening the app came back to the live player (`am-kill-return.png`). This
+  is the counterpart to `am force-stop`, which does kill the service and is
+  covered by the encrypted snapshot in m2a-device-run.txt §9.
+
+7. What this round did NOT verify
+
+  * A seek inside a lossless stream. The code decodes from the top and drops
+    the frames before the target; that path was unit-tested for the MP3 side
+    only.
+  * The 512 MiB eviction (LeastRecentlyUsedCacheEvictor) — not filled, not
+    verified; and no measurement of what decoding in the app costs the
+    battery.
+  * Offline replay of a track from the real server (only the fixture's).
+  * The lock screen card, a direct tap on the notification's buttons, headphone
+    unplug (Audio Becoming Noisy) and audio-focus loss: untouched this round
+    and still unverified.
+  * The scrobble outbox's offline resend: still unit-tested only.
+
+8. One operational note (not a product bug)
+
+  `pkill -f sleeve-fixture` over ssh kills the ssh command's own shell, because
+  the pattern matches the shell's command line; the fixture then looks like it
+  died by itself. `pkill -x sleeve-fixture` is what works.

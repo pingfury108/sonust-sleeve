@@ -418,3 +418,32 @@ WAV 流交给 ExoPlayer（WAV 不需要任何 codec）。不是 MP3 的流原样
 服务器回落到无损原始文件时的行为（现在会透传，在这台手机上就是崩）；缓存 512 MiB 淘汰与
 「清除缓存」的效果；应用内解码的耗电；fixture 端到端这一轮没有重跑（非 MP3 的透传分支因此
 没有真机验证，只走了 MP3 那条）。
+
+## M2-B 第三轮：无损回落播放、缓存离线重放与清空（真机）
+
+原始输出与命令见 [`m2b3-flac-cache-run.txt`](m2b3-flac-cache-run.txt)，截图 `m2b3-*.png`。
+
+**这一轮做的**：服务器没有某首歌的 MP3 镜像时会回落成原始 FLAC，而这台手机在应用
+进程里创建任何软件音频 `MediaCodec` 都会 SIGSEGV（见上一轮），所以 FLAC 也由 Sleeve
+自己解码：`crates/sleeve-ui/src/flac.rs`（symphonia，纯 Rust）经 JNI 交给
+`apps/android/…/PcmDataSource.java`（原 `Mp3PcmDataSource`，现在同时认 MP3、FLAC、WAV），
+一样变成 PCM/WAV 流交给 ExoPlayer。非 MP3/FLAC/WAV 的流会被**明确拒绝**（抛
+`IOException`），不再透传给会崩进程的解码器。
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 真实服务回归（MP3 路径） | 通过：设置页从加密库读出的真实连接「✓ 连接正常」「已连接 · Sonust 0.1.0」（本轮没有重新输入凭据）；播放真实曲目 `stream sleeve:v1:e446d95cb16d9e6d:tr-174:mp3: mp3, from the network`，`PLAYING(3)`，position 68530 → 75030 → 81830 ms | `m2b3-real-playing.png`、§2 |
+| 真实服务会不会回落 FLAC | 不会：探测 26 首（search3 12 + getRandomSongs 14），`format=mp3` 全部 `206 audio/mpeg` + `ID3` 头。真实服务的回落无法复现 | §3 |
+| **FLAC 回落播放** | 通过：fixture 用**真实 FLAC 文件**（从真实服务下的 tr-158，20 713 692 字节，`fLaC` 头）喂「没有镜像的第六张专辑」；播放 `andata VI`：`stream …:tr-41:mp3: flac, from the network`，fixture 回 `206 20713682 bytes`，`PLAYING(3)`，position 6343 → 27391 ms，`AudioTrack … state:started sampleRate=48000` | `m2b3-flac-playing.png`、§3 |
+| 缓存整首 + 离线重放 | 通过：日志显示 `wav, whole on the phone`（整首在手机上）；**停掉 fixture**（`ss -ltn` 无监听）后再播，仍 `PLAYING(3)`、position 6309、buffered 30000，日志仍是 `whole on the phone` | `m2b3-offline-cached.png`、§4 |
+| 清除缓存 | 通过：设置页「已缓存 59.3 MB」→ 点「清除缓存」→ `run-as … du -sk cache/audio` 从 **60931 KB 降到 39 KB** | `m2b3-cache-cleared.png`、§5 |
+| `am kill`（服务存活） | 通过：退到桌面后 `am kill top.pingfury.sleeve`，进程仍在（pid 29110），播放继续并走到下一首（active item id=1），回到 App 是活着的播放器 | §6 |
+
+**这一轮没有验证的**（不要当作已完成）：
+
+- 无损流里的 **seek**（代码是从头解码再丢帧；只有 MP3 那侧有单测）。
+- **512 MiB 淘汰**没有真的写满验证；应用内解码的耗电/CPU 没量。
+- **真实服务的离线重放**没做（离线只验证了 fixture 的 30 s WAV 整首缓存）。
+- 锁屏卡片、通知栏按钮直接点按、耳机拔出（Audio Becoming Noisy）、音频焦点丢失 ——
+  这一轮没有做，仍未验证。
+- scrobble 待发队列的离线重发 —— 仍只有单元测试。
