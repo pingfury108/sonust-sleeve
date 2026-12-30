@@ -10,6 +10,8 @@
 //! * `sleeve-core` holds the domain model, one loaded library and the
 //!   playback queue reducer. `sleeve-sonust` speaks the protocol,
 //!   `sleeve-store` keeps the credentials — none of them knows nsh.
+//! * [`mp3`] decodes the MP3 mirror in the app's own process, for the phones
+//!   whose `MediaCodec` cannot (see the module's own words).
 //! * [`theme`] is the app's vocabulary over the design tokens in
 //!   `theme.json`; [`icons`] is the icon set, [`widgets`] the app's own
 //!   components, [`pages`] the screens.
@@ -21,6 +23,7 @@ mod api;
 mod host;
 mod icons;
 mod media;
+mod mp3;
 mod pages;
 mod player;
 mod state;

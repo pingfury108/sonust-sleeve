@@ -1,0 +1,177 @@
+M2-B, second round: the real-track crash, its cause, and playing without the
+phone's decoder
+===========================================================================
+
+Machine: PCW (pfy-pcw), device 192.168.31.245:41765 (MIX 4 / 2106118C,
+1080x2400, density 440, MIUI 14 / Android 14, build V816.0.8.0.UKMCNXM).
+Two servers: the repository's fixture on http://127.0.0.1:4533 (+ adb
+reverse, its own throwaway credentials) and the real server
+https://st.pingfury.top with an API key kept outside the repository
+(/tmp/sleeve-real-api-key on the workstation, read into a shell variable,
+typed into the settings form with `adb shell input text`, never echoed).
+No key appears in this file: the checks below print counts, not values.
+
+1. The crash, and where it comes from
+
+  Tapping a song in the real library killed the process, every time, the
+  same way (five entries in dropbox by the end of the round):
+
+    Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x7f34642eb0
+    in tid 20573 (ExoPlayer:Playb), pid 18636 (top.pingfury.sleeve)
+
+  The fault address is identical in every process, every thread. Resolving
+  it against the crashing app's own memory map (`/proc/<pid>/maps`, read
+  with `run-as`):
+
+    fault/pc  0x7f34642eb0  /system/lib64/libunwindstack.so   perms=r--p
+    lr        0x7f345e4318  /system/lib64/libmedia.so          perms=r-xp
+    x1/x17/x9 0x7f345de21c  /system/lib64/libmedia.so          perms=r-xp
+    x16       0x7f34b61588  /system/lib64/libstagefright.so    perms=r--p
+
+  i.e. code inside libmedia's MediaCodec jumped to an address that is a
+  read-only data page — a corrupted call target, not a bad pointer read.
+
+  What the app's own log says just before it dies (13:22 and 13:14 runs):
+
+    I/DMCodecAdapterFactory: Creating an asynchronous MediaCodec adapter …
+    D/MediaCodec: dynamicEnableMediaLog getprop frameworks.media.debug.MediaCodec: -1,
+    I/libc: handling signal: 11
+    I/libc: debuggerd_dispatch_pseudothread start. crashing tid: 21009
+
+  So it is creating the decoder, two milliseconds into `MediaCodec`.
+
+2. The bisection: it is not Sleeve, not Media3, not the cache, not HTTPS
+
+  Each row was built, installed and run on the phone:
+
+  | what ran                                              | result             |
+  |-------------------------------------------------------|--------------------|
+  | Sleeve, fixture (plain HTTP, WAV, same cache)          | plays 20 min, fine |
+  | Sleeve, real server (HTTPS, MP3), cache in front       | SIGSEGV at codec   |
+  | Sleeve, real server, **asynchronous adapter disabled** | SIGSEGV, same addr |
+  | Sleeve, decoder name logged first                      | `decoders for audio/mpeg: c2.android.mp3.decoder` |
+  | Sleeve, MediaCodec created on a plain thread in       | SIGSEGV, same addr |
+  |   `MainActivity` (no ExoPlayer, no cache)              |                    |
+  | Sleeve, same probe with the nsh UI never mounted       | SIGSEGV, same addr |
+  | Sleeve, probe on the **main** thread                   | SIGSEGV, same addr |
+  | Sleeve, probe of `c2.android.flac.decoder` only        | SIGSEGV, same addr |
+  | **a separate 8 KB app** (`top.pingfury.codecprobe`,    | SIGSEGV, same addr |
+  |   no Media3, no nsh, no native code of its own) whose  |                    |
+  |   only statement is `MediaCodec.createByCodecName(…)`  |                    |
+  | that same 8 KB app, `OMX.google.mp3.decoder`           | SIGSEGV, same addr |
+  | that same 8 KB app, `MediaPlayer` on the same MP3      | **prepared 1411 ms, played to completion** |
+
+  The last two rows are the answer. `MediaPlayer` decodes in the media
+  server's process and plays the very same MP3 file; `MediaCodec` decodes in
+  the app's own process and dies — in *any* app. The phone exposes exactly
+  one MP3 decoder (`c2.android.mp3.decoder`, alias `OMX.google.mp3.decoder`,
+  from the swcodec APEX at `/apex/com.android.media.swcodec`, both APEXes at
+  versionCode 340090000, no vendor MP3 decoder in any `/vendor/etc/
+  media_codecs*.xml`) and creating *any* `c2.android.*` audio codec in an app
+  process takes the process down. `libnsh.so` is not the trigger: it exports
+  125 symbols, all `Java_com_longbridge_nsh_*`, nothing that could interpose.
+
+  Conclusion: a fault in this ROM's in-process Codec2 path, not something an
+  app can fix — and not something an app can avoid while it asks MediaCodec
+  to decode MP3.
+
+3. The fix: Sleeve decodes the MP3 itself
+
+  WAV (no codec at all) has always played, so the stream the player is given
+  is now PCM:
+
+    crates/sleeve-ui/src/mp3.rs       a streaming Layer III decoder (symphonia
+                                      0.6.1, pure Rust) over JNI: push bytes,
+                                     pull interleaved 16-bit samples. 6 unit
+                                     tests; a real mirror decodes too
+                                     (59 684 bytes → 1.28 s of 44.1 kHz stereo).
+    apps/android/…/Mp3.java           the JNI surface.
+    apps/android/…/Mp3PcmDataSource.java
+                                     the data source ExoPlayer reads: it sniffs
+                                     the first bytes through the cache, and for
+                                     an MP3 mirror hands ExoPlayer a WAV stream
+                                     (44-byte header whose data length is the
+                                     track's own duration, then PCM decoded as
+                                     the cached bytes arrive). Anything that is
+                                     not MP3 — the fixture's WAV, a server that
+                                     fell back to a lossless file — is passed
+                                     through untouched. Seeking opens the cached
+                                     stream at the MP3 byte for the time asked.
+    SleevePlayer.java                builds its MediaItems with `#dm=<ms>` (a
+                                     fragment: never sent to the server) so the
+                                     stream knows how long the track is; asks
+                                     for the synchronous codec adapter (which
+                                     changed nothing here, and is the more
+                                     widely exercised path); logs which decoder
+                                     the phone picks.
+    PlaybackCache.java               `streamFactory()` — the same SimpleCache and
+                                     the same key in front of the network; the
+                                     cache still holds the MP3 the server sent.
+
+4. Device run: the real track plays
+
+  `scripts/android-app.sh --install` on PCW → BUILD SUCCESSFUL, installed,
+  started. Settings still connected to https://st.pingfury.top from the
+  encrypted store (nothing re-entered this round).
+
+  Tapped play on the listen page (the queue the last process left):
+
+    dumpsys media_session:
+      state=PlaybackState {state=PLAYING(3), position=8938,
+        buffered position=59800, speed=1.0, error=null}
+      metadata: description=Always Online, 林俊杰, JJ陆
+    25 s later:  state=PLAYING(3), position=31609, buffered=82400
+    70 s later:  state=PLAYING(3), position=70676, buffered=120900
+    6 s later, app in the background (`input keyevent 3`):
+                 state=PLAYING(3), position=70676 … still playing
+
+    logcat: AudioTrack start(96) with sr 48000 ch 2, and the phone's own
+    audio meter reporting the signal, not silence:
+      [audioTrackData][fine] 5s (…)  pid 23529 … sr 48000 ch 2 fmt 1
+        maxAmplitude 17039
+      [audioTrackData][fine] 10s (…) maxAmplitude 32736
+
+  Screenshots: m2b2-real-playing.png (「正在播放 / Always Online / 林俊杰 ·
+  JJ陆 / 0:31 / 3:45」, the pause button showing, and the same track in the
+  mini player), m2b2-after-restart.png (after `am force-stop` and starting
+  again: the app reconnects from the encrypted store and restores the queue).
+
+5. The cache, still keyed without the credential
+
+  After the real track played:
+
+    cache index (databases/exoplayer_internal.db, strings):
+      S>sleeve:v1:e446d95cb16d9e6d:tr-1:mp3
+      U>sleeve:v1:e446d95cb16d9e6d:tr-33:mp3      ← the track that played
+      (plus the fixture's own scope c94cafa6249b601a:tr-1..tr-12)
+    cache/audio/5/13.6780.1798610400890.v3.exo   3 522 560 bytes  (real MP3)
+    cache/audio/6/12.0.1798607121446.v3.exo        59 684 bytes  head 49 44 33 03
+      (ID3v2.3 — the MP3 mirror's bytes, not a lossless fallback)
+    API key in the cache index / in the cached audio / in logcat:  0 / 0 / 0
+
+6. Regression
+
+  Keystore vault: `shared_prefs/sleeve_vault.xml` holds two sealed entries
+  (connection, playback) and `grep -c` finds the server's host name 0 times;
+  the old plaintext `files/nsh/…/connection.json` is gone. After
+  `am force-stop` + restart the app came back connected, from the vault.
+
+  Background playback: see above — still PLAYING with the app in the
+  background.
+
+  Not re-run this round (honestly): the fixture end-to-end (connect / library
+  / play / lyrics / scrobble) was not walked through again after this change,
+  so the non-MP3 pass-through branch of Mp3PcmDataSource has not been
+  exercised on the device — only the MP3 path has. `cargo test --workspace`
+  and `nsh check` pass.
+
+7. What is still not verified / still open
+
+  * Cache hit and offline replay of a real track (the phone has a real MP3 in
+    the cache now, but nothing was done to force a replay from it);
+  * a track the server serves as the lossless original instead of the MP3
+    mirror: it is passed through to MediaCodec, which on this phone means the
+    crash above — the honest answer is that on this ROM such a stream fails;
+    the fix is for the app to decode or reject it, which is not done;
+  * cache eviction at the 512 MiB cap and the effect of 「清除缓存」;
+  * CPU and battery cost of decoding MP3 in the app rather than in the codec.

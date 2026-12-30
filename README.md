@@ -58,7 +58,22 @@ nsh 仍固定在 **0.11.1**：这一版在 Android 上会把「带 padding 的�
 **容器自己不带 padding 去装可点的子元素**，要内侧留白就用 margin。细节见
 `docs/PLAN.md` §4 与 `docs/evidence/README.md` 的「命中偏移」一节。
 
-### M2-B：默认 MP3 镜像与弱网缓存（本轮）
+### M2-B：默认 MP3 镜像与弱网缓存（两轮）
+
+**第二轮：真实曲目现在真的在手机上放出来了。** 上一轮点真实曲目必然 SIGSEGV，根因已经查清：
+不是 HTTPS、不是 Media3、不是缓存，而是**这台手机的 ROM 在应用进程里创建任何软件音频
+`MediaCodec` 都会崩** —— 单独一个 8 KB、只写着 `MediaCodec.createByCodecName("c2.android.mp3.decoder")`
+的测试 App 死在与 Sleeve 完全相同的地址（`0x7f34642eb0`，`/proc/pid/maps` 解析到
+`libmedia` 跳到 `libunwindstack.so` 的一段只读数据页），`c2.android.flac.decoder` 与
+`OMX.google.mp3.decoder` 一样，`MediaPlayer`（在 media server 进程里解码）却能把同一首 MP3 放完。
+所以 Sleeve 改成**自己解码 MP3**：`crates/sleeve-ui/src/mp3.rs`（symphonia 0.6.1，纯 Rust，
+经 JNI 给 Android 宿主）把缓存的 MP3 变成 PCM，`Mp3PcmDataSource.java` 以一个 WAV 流交给
+ExoPlayer —— WAV 不需要任何 codec，正是 fixture 那条路径。不是 MP3 的流（fixture 的 WAV、
+服务器回落的原始文件）原样透传。真机结果：真实曲目 `PLAYING(3)`、进度前进（0:31 / 3:45）、
+退到后台仍在放，缓存里是真实 scope 的 key `sleeve:v1:e446d95cb16d9e6d:tr-33:mp3`、缓存字节
+是 ID3 开头的 MP3、API Key 在索引/音频/logcat 里都数不到。证据见
+`docs/evidence/m2b2-real-playback.txt`。
+
 
 真实服务上量到的差别：同一首歌的原始文件可以是 23.9 MB 的 FLAC，而 `format=mp3` 的镜像只有
 4.9 MB。所以**每个流地址现在默认带 `format=mp3`**（不带 `maxBitRate` —— 实测服务器忽略它，
@@ -75,7 +90,7 @@ key 由「版本 + 库的哈希 + 曲目 id + 格式」组成（`sleeve:v1:<scop
 
 **真机已验证**：fixture 上缓存真的写盘、key 无凭据、scrobble 仍出现；真实服务上「测试连接 →
 连接正常」（Key 打码）、曲库与真实封面加载、缓存换到真实服务的 scope。
-**未验证（如实记录）**：在真机上**播放真实曲目会崩** —— 两次都在点歌后
+**第一轮未验证（第二轮已修，见上）**：在真机上**播放真实曲目会崩** —— 两次都在点歌后
 `Fatal signal 11 (SIGSEGV) in tid … (ExoPlayer:Playb…)`，本轮没查出原因（同一份代码在
 fixture 的明文 HTTP + WAV 上放了二十分钟没事，差别是 HTTPS 与 MP3 解码），所以真实曲目的
 `PLAYING`、缓存里的 MP3（ID3）字节、缓存命中/离线重放都**没有**验证。细节见

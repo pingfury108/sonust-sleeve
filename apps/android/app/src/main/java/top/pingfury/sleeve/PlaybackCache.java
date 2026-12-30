@@ -123,12 +123,26 @@ final class PlaybackCache {
     }
 
     /**
-     * The cache in front of the network, for the player to read streams
-     * through: what is on disk comes from disk, the rest from the server and
-     * lands on disk as it plays.
+     * The cache in front of the network, for the prefetcher and for a stream
+     * handed straight through: what is on disk comes from disk, the rest from
+     * the server and lands on disk as it plays.
      */
     CacheDataSource.Factory dataSourceFactory() {
         return factory;
+    }
+
+    /**
+     * What the player reads a track's audio through: the cached MP3, decoded
+     * in this process to the PCM a WAV carries.
+     *
+     * <p>The decoder is here because the phone's own audio codecs are not
+     * usable in an app — see {@link Mp3}. The cache still holds the MP3 the
+     * server sent, under the key {@code sleeve:v1:<scope>:<track>:mp3}; a
+     * stream that is not an MP3 (the fixture's WAV, a server that fell back to
+     * the lossless original) is handed through untouched.
+     */
+    DataSource.Factory streamFactory() {
+        return () -> new Mp3PcmDataSource(factory);
     }
 
     /** The cache itself, for the player and for the prefetcher. */

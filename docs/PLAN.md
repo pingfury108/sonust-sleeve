@@ -102,7 +102,7 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
   耳机拔出 / 音频焦点），以及 `新建歌单` 旁边那个 ＋ 药丸在真机上点不动（输入框 + 键盘回车
   可以建）——逐条列在 `docs/evidence/README.md`「M2-A 第三轮」。
 
-### M2-B — 弱网（本轮第一半：默认 MP3 镜像与磁盘缓存）
+### M2-B — 弱网（默认 MP3 镜像、磁盘缓存与自带的 MP3 解码）
 
 | 项 | 位置 | 状态 |
 |---|---|---|
@@ -111,11 +111,27 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
 | 磁盘缓存 | `apps/android/…/PlaybackCache.java` | 完成：`SimpleCache` + `LeastRecentlyUsedCacheEvictor(512 MiB)`，`CacheDataSource` 挡在所有流前，key 由 `MediaItem.setCustomCacheKey` 交给缓存，`CacheKeyFactory` 只认这个 key，没有 key 时用「去掉 query 的路径」的哈希，绝不使用带凭据的 URL |
 | 弱网缓冲与预取 | `SleevePlayer.java` | 完成：`DefaultLoadControl` min 30 s / max 120 s，起播 2.5 s；Media3 自身的读前（会写进同一份缓存）+ 1 MiB 的下一首预取（当前曲缓冲 ≥ 20 s 才启动，读的是主线程维护的标志位——ExoPlayer 不能跨线程问） |
 | 设置页缓存入口 | `sleeve-ui` + `CacheBridge.java` | 完成：`cache.stats` / `cache.clear`，设置页显示「已缓存 x MB」与「清除缓存」；主界面不显示 |
-| **真机验证** | `docs/evidence/m2b-cache-run.txt` | **部分**：fixture 缓存写盘 / key 无凭据 / scrobble 通过；真实服务连接、真实曲库与封面、真实 scope 通过。**在真机上播放真实曲目会崩**（`SIGSEGV`，线程 `ExoPlayer:Playb…`，两次复现，原因未查明）—— 因此真实曲目的 `PLAYING`、缓存里的 MP3 字节、离线重放**未验证** |
+| **应用内 MP3 解码** | `crates/sleeve-ui/src/mp3.rs` + `apps/android/…/Mp3.java` | 完成：symphonia 0.6.1（纯 Rust，MPL-2.0）流式解码 Layer III，JNI 进/出（push 字节 / pull 交错 16 位样本），6 个单元测试 + 真实镜像文件解码实测 |
+| **PCM 数据源** | `apps/android/…/Mp3PcmDataSource.java` | 完成：先经缓存嗅探首字节，MP3 就以 WAV 流交给 ExoPlayer（44 字节头，数据长度取曲目时长，来自 `#dm=<ms>` 这个不会被发到服务器的 fragment），边到边解码；非 MP3 透传；seek 直接开到对应的 MP3 字节。缓存里仍然存 MP3，key 不变 |
+| **真机验证（第一轮）** | `docs/evidence/m2b-cache-run.txt` | fixture 缓存写盘 / key 无凭据 / scrobble 通过；真实服务连接、真实曲库与封面、真实 scope 通过；真实曲目播放当时崩（原因见下） |
+| **真机验证（第二轮）** | `docs/evidence/m2b2-real-playback.txt` | **通过**：真实曲目 `PLAYING(3)`、进度 8938 → 31609 → 70676 ms 推进、`AudioTrack` maxAmplitude 17039/32736（有声音）、退到后台仍 PLAYING；缓存里有真实 scope 的 `tr-33` key 与 3 522 560 字节的 MP3（另一段 59 684 字节以 `ID3` 开头）；API Key 在缓存索引/音频/logcat 计数 0；Keystore 与后台播放回归通过 |
 
-**M2-B 剩下的**：上面那个真实曲目播放崩溃（下轮第一件事：分清是 HTTPS 栈、MP3 解码还是
-缓存数据源）；离线重放的真机验证（fixture 的整首已缓存，但还没停掉 fixture 复放过）；
-缓存淘汰与「清除缓存」在真机上的效果；下载与离线（真正的离线列表）。
+**真实曲目崩溃的根因（已查清，第二轮）**：这台手机（Xiaomi MIX 4，MIUI 14 / Android 14，
+V816.0.8.0.UKMCNXM）在**应用进程内创建任何软件音频 `MediaCodec` 都会 SIGSEGV**。证据链：
+同一份代码在 fixture 明文 HTTP + WAV 下放 20 分钟没事；关掉异步适配器没用；日志显示选的是
+`c2.android.mp3.decoder`；把 `MediaCodec.createByCodecName` 挪到普通线程、主线程、去掉 nsh UI
+都一样；`c2.android.flac.decoder`、`OMX.google.mp3.decoder` 也一样；**另写一个 8 KB、不依赖
+Media3/nsh/自有原生库的 App，唯一一句 `createByCodecName("c2.android.mp3.decoder")` 死在同一地址**
+（`0x7f34642eb0`，按 `/proc/pid/maps` 落在 `libunwindstack.so` 的只读页 —— 也就是
+`libmedia` 里一次跳到坏地址的间接调用）；而 `MediaPlayer`（在 media server 进程解码）能把同一首
+MP3 放完。设备上没有任何 vendor MP3 解码器，两个 APEX 版本一致（340090000），`libnsh.so` 只导出
+125 个 `Java_com_longbridge_nsh_*` 符号。所以这是 ROM 的问题，绕不过去 —— 绕开的办法是**不走
+MediaCodec**：Sleeve 在应用进程里自己解码（见上表）。
+
+**M2-B 剩下的**：真实曲目的缓存命中 / 离线重放（手机上已经有真实 MP3，但没做一次强制复放）；
+服务器回落成无损原始文件时的处理（现在会透传给 MediaCodec，在这台手机上就是崩，应该改成
+解码或明确拒绝）；缓存淘汰到 512 MiB 的行为与「清除缓存」的效果；应用内解码的耗电与 CPU；
+下载与离线（真正的离线列表）。
 
 ### M3 — 打磨
 

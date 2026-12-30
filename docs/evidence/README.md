@@ -48,6 +48,9 @@
 | `m2b-cache-settings.png` | M2-B：设置页的「已缓存 4.4 MB」与「清除缓存」（主界面没有这些） |
 | `m2b-real-settings-tested.png` | M2-B：真实服务 `https://st.pingfury.top` + `admin` + 打码的 API Key，测试连接「✓ 连接正常」 |
 | `m2b-real-library.png` | M2-B：从真实服务加载的曲库（Always Online 林俊杰 3:45、Linkin Park 等，封面也是真的） |
+| `m2b2-real-playback.txt` | M2-B 第二轮：崩溃根因（同一地址、`/proc/pid/maps` 解析、8 KB 测试 App 复现、`MediaPlayer` 对照）、应用内 MP3 解码的实现与真机播放 / 缓存 / 回归输出 |
+| `m2b2-real-playing.png` | M2-B 第二轮：真实曲目在真机上正在播放（「正在播放 / Always Online / 林俊杰 · JJ陆 / 0:31 / 3:45」） |
+| `m2b2-after-restart.png` | M2-B 第二轮：`am force-stop` 后重开，从 Keystore 里连回真实服务并恢复队列 |
 
 ## M0B 实测：Android 宿主 + Media3 的后台播放
 
@@ -383,3 +386,34 @@ adb shell am start -n top.pingfury.sleeve/top.pingfury.sleeve.MainActivity
 - 缓存里真的是 MP3（ID3/MPEG 帧头）而不是回落文件；
 - 缓存命中与离线重放（fixture 的整首 1 323 044 字节已经缓存，但没有停掉 fixture 复放一次）；
 - 缓存淘汰到上限的行为与「清除缓存」在真机上的效果（按钮点了但没复看）。
+
+## M2-B 第二轮：真实曲目播放的根因与自带的 MP3 解码（真机）
+
+原始输出见 [`m2b2-real-playback.txt`](m2b2-real-playback.txt)，截图 `m2b2-*.png`。
+
+**根因**：第一轮的 `SIGSEGV` 不是 HTTPS、不是 Media3、不是缓存，而是这台手机（MIX 4，MIUI 14 /
+Android 14）的 ROM：**在应用进程里创建任何软件音频 `MediaCodec` 都会崩**，每次崩在同一个地址
+`0x7f34642eb0`（按 `/proc/pid/maps` 是 `libunwindstack.so` 的只读页，调用方在 `libmedia`）。
+把一个 8 KB、只写着 `MediaCodec.createByCodecName("c2.android.mp3.decoder")` 的独立 App 装上去，
+死法完全相同；`c2.android.flac.decoder`、`OMX.google.mp3.decoder`、主线程、普通线程都一样；
+`MediaPlayer`（在 media server 进程里解码）能把同一首 MP3 完整放完。
+
+**修法**：Sleeve 不再让 `MediaCodec` 碰音频。`crates/sleeve-ui/src/mp3.rs`（symphonia 0.6.1，
+纯 Rust）在应用进程里把 MP3 解成 PCM，经 JNI 交给 `Mp3PcmDataSource.java`，后者把 PCM 当作
+WAV 流交给 ExoPlayer（WAV 不需要任何 codec）。不是 MP3 的流原样透传。
+
+**真机通过的**：
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 真实曲目播放 | `state=PLAYING(3)`，position 8938 → 31609 → 70676 ms 推进，metadata「Always Online / 林俊杰 / JJ陆」 | `m2b2-real-playback.txt` §4、`m2b2-real-playing.png` |
+| 真的有声音 | 系统音频计量 `maxAmplitude 17039` → `32736`，`AudioTrack` sr 48000 ch 2 | §4 |
+| 后台播放回归 | 退回桌面后仍 `PLAYING(3)` | §4 |
+| 缓存与 key | 索引里 `sleeve:v1:e446d95cb16d9e6d:tr-33:mp3`（真实 scope），真实曲目缓存 3 522 560 字节；另一段 59 684 字节以 `49 44 33 03`（ID3v2.3）开头，证明是 MP3 镜像 | §5 |
+| key 无凭据 | API Key 在缓存索引 / 缓存音频 / logcat 计数 **0 / 0 / 0** | §5 |
+| Keystore 回归 | vault 两条密文、明文主机名计数 0、旧明文配置目录为空；`am force-stop` 重开后连回真实服务 | §6、`m2b2-after-restart.png` |
+
+**仍然没有验证的**：真实曲目的缓存命中与离线重放（手机上已有真实 MP3，但没做一次强制复放）；
+服务器回落到无损原始文件时的行为（现在会透传，在这台手机上就是崩）；缓存 512 MiB 淘汰与
+「清除缓存」的效果；应用内解码的耗电；fixture 端到端这一轮没有重跑（非 MP3 的透传分支因此
+没有真机验证，只走了 MP3 那条）。

@@ -16,7 +16,10 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.datasource.DataSourceBitmapLoader;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.CacheBitmapLoader;
 import androidx.media3.session.MediaSession;
@@ -128,14 +131,40 @@ final class SleevePlayer implements Player.Listener {
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build();
-        this.player = new ExoPlayer.Builder(this.context)
+        // Which decoder a track goes to is the phone's to choose. The choice is
+        // logged (a codec's name is not a credential) because a phone whose
+        // audio decoder cannot be created is something this app has to be able
+        // to see: the file it is given is a plain MP3 mirror, not the lossless
+        // original, and a decoder that dies on it dies before a sound is made.
+        MediaCodecSelector decoders = (mimeType, secure, tunneling) -> {
+            java.util.List<MediaCodecInfo> infos =
+                    MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling);
+            StringBuilder names = new StringBuilder();
+            for (MediaCodecInfo info : infos) {
+                if (names.length() > 0) {
+                    names.append(", ");
+                }
+                names.append(info.name);
+            }
+            Log.i(TAG, "decoders for " + mimeType + ": " + names);
+            return infos;
+        };
+        // The asynchronous adapter is what Media3 picks by default on this API
+        // level: it hands the codec a callback thread of its own. Sleeve's
+        // player is synchronous everywhere else, and the synchronous adapter is
+        // the older, far more widely exercised path — so it is the one asked for.
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this.context)
+                .setMediaCodecSelector(decoders)
+                .setEnableDecoderFallback(true)
+                .forceDisableMediaCodecAsynchronousQueueing();
+        this.player = new ExoPlayer.Builder(this.context, renderers)
                 .setAudioAttributes(audioAttributes, /* handleAudioFocus */ true)
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 // Every stream the player opens goes through the disk cache
                 // first: what was played once is played again from the phone.
                 .setMediaSourceFactory(
-                        new DefaultMediaSourceFactory(this.audio.dataSourceFactory()))
+                        new DefaultMediaSourceFactory(this.audio.streamFactory()))
                 .setLoadControl(new DefaultLoadControl.Builder()
                         .setBufferDurationsMs(
                                 MIN_BUFFER_MS,
@@ -248,6 +277,15 @@ final class SleevePlayer implements Player.Listener {
             }
             String url = item.optString("url", "");
             String art = item.optString("art", "");
+            // How long the track is, for the stream the host decodes: a WAV
+            // says how many bytes of PCM it has, and a seek needs to know how
+            // long the whole thing is. It is a fragment, so it never reaches
+            // the server — and the cache key the app gave the track is what
+            // names it on disk, not the URL.
+            long durationMs = item.optLong("durationMs", 0);
+            if (durationMs > 0) {
+                url = url + "#dm=" + durationMs;
+            }
             // The key this track's audio is cached under. The app made it from
             // the track and the format; it is not the URL, which carries the
             // credentials — and the cache keeps its keys in file names.
