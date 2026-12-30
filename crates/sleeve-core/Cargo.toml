@@ -8,3 +8,4 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }

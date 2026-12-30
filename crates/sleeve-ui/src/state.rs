@@ -135,6 +135,8 @@ pub enum Route {
     Album(String),
     /// One playlist and its tracks.
     Playlist(String),
+    /// 新建歌单: the name, and the button that makes it.
+    NewPlaylist,
 }
 
 /// How the connection stands.
@@ -301,6 +303,11 @@ struct Inner {
     group: Signal<LibraryGroup>,
     connection: Signal<ConnectionState>,
     library: Signal<Rc<Library>>,
+    /// The library's songs as the 「歌曲」 list shows them: read by pinyin, so
+    /// the Chinese titles sit among the Latin ones instead of after them. The
+    /// server's own order stays in `library` — albums and playlists draw from
+    /// that — and this is sorted once per load, not once per row.
+    songs_ordered: Signal<Rc<Vec<Track>>>,
     search: Signal<SearchState>,
     album: Signal<AlbumState>,
     playlist: Signal<PlaylistState>,
@@ -370,6 +377,7 @@ impl AppState {
                 group: signal(LibraryGroup::Songs),
                 connection: signal(ConnectionState::Unconfigured),
                 library: signal(Rc::new(Library::empty())),
+                songs_ordered: signal(Rc::new(Vec::new())),
                 search: signal(SearchState::Idle),
                 album: signal(AlbumState::Loading),
                 playlist: signal(PlaylistState::Loading),
@@ -640,6 +648,14 @@ impl AppState {
         self.inner.library.get()
     }
 
+    /// The library's songs in the order the 「歌曲」 list shows them: by
+    /// pinyin, so a Chinese title is not exiled to the end of the page. The
+    /// list is sorted once when the library loads; a search or an album page
+    /// keeps the order the server gave it.
+    pub fn songs_ordered(&self) -> Rc<Vec<Track>> {
+        self.inner.songs_ordered.get()
+    }
+
     /// What the search is doing.
     pub fn search(&self) -> SearchState {
         self.inner.search.get()
@@ -769,6 +785,9 @@ impl AppState {
                         .map(|track| track.id.0.clone())
                         .collect(),
                 ));
+                self.inner
+                    .songs_ordered
+                    .set(Rc::new(sleeve_core::songs_by_pinyin(&library.songs)));
                 self.inner.library.set(Rc::new(library));
                 self.inner.notice.set(None);
                 let _ = (songs, albums);
@@ -813,6 +832,7 @@ impl AppState {
         self.fill_form(&Connection::default());
         self.inner.api.borrow_mut().take();
         self.inner.library.set(Rc::new(Library::empty()));
+        self.inner.songs_ordered.set(Rc::new(Vec::new()));
         self.inner.search.set(SearchState::Idle);
         self.inner.connection.set(ConnectionState::Unconfigured);
         // The file first: it is the one that needs no channel.
@@ -974,6 +994,11 @@ impl AppState {
         self.inner.playlist.get()
     }
 
+    /// Opens 新建歌单: the page that names a playlist and makes it.
+    pub fn start_new_playlist(&self) {
+        self.inner.route.set(Route::NewPlaylist);
+    }
+
     /// Opens the playlist page for `playlist_id` and loads its tracks.
     pub fn open_playlist(&self, playlist_id: &str) {
         let Some(api) = self.inner.api.borrow().clone() else {
@@ -1032,8 +1057,14 @@ impl AppState {
         app_task(async move {
             let songs: Vec<&str> = current.iter().map(String::as_str).collect();
             match api.create_playlist(&name, &songs).await {
-                Ok(()) => state.refresh_playlists(),
-                Err(_) => state.inner.notice.set(Some("歌单没能建起来".to_owned())),
+                Ok(()) => {
+                    log::info!("new playlist: the server made it ({} with it)", songs.len());
+                    state.refresh_playlists();
+                }
+                Err(error) => {
+                    log::warn!("new playlist: the server refused ({:?})", error.kind());
+                    state.inner.notice.set(Some("歌单没能建起来".to_owned()));
+                }
             }
         });
     }

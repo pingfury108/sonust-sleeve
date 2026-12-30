@@ -16,7 +16,7 @@
 
 use std::rc::Rc;
 
-use nsh_core::element::{FontWeight, ImageSrc, TouchEvent, input};
+use nsh_core::element::{AutoCapitalize, FontWeight, ImageSrc, TouchEvent, input};
 use nsh_core::prelude::*;
 
 use crate::icons::Icon;
@@ -694,11 +694,12 @@ fn content(state: AppState) -> impl IntoElement {
         ))
 }
 
-/// 歌曲: the library's tracks, virtualized.
+/// 歌曲: the library's tracks, virtualized, read by pinyin so a Chinese title
+/// sits where it is read rather than after every Latin one.
 fn songs(state: AppState) -> impl IntoElement {
     let empty = {
         let state = state.clone();
-        move || state.library().songs.is_empty()
+        move || state.songs_ordered().is_empty()
     };
     view()
         .flex_1()
@@ -709,23 +710,25 @@ fn songs(state: AppState) -> impl IntoElement {
         .child(when(
             {
                 let state = state.clone();
-                move || !state.library().songs.is_empty()
+                move || !state.songs_ordered().is_empty()
             },
             move || {
                 let state = state.clone();
                 let count = {
                     let state = state.clone();
-                    move || state.library().songs.len()
+                    move || state.songs_ordered().len()
                 };
                 list(count, move |at| {
                     let state = state.clone();
                     let index = at.index();
-                    let Some(track) = state.library().songs.get(index).cloned() else {
+                    let Some(track) = state.songs_ordered().get(index).cloned() else {
                         return view().into_element();
                     };
                     let press = {
                         let state = state.clone();
-                        move || state.play_tracks(state.library().songs.clone(), index)
+                        // The queue is the list as it is shown: what plays
+                        // after this row is the next row down the screen.
+                        move || state.play_tracks((*state.songs_ordered()).clone(), index)
                     };
                     let playing = {
                         let state = state.clone();
@@ -859,25 +862,17 @@ fn artists(state: AppState) -> impl IntoElement {
 /// something to fill later, and the listener is usually listening to the
 /// thing they want in it.
 fn playlists(state: AppState) -> impl IntoElement {
-    let name = signal(String::new());
-    let create = {
+    let start = {
         let state = state.clone();
         move || {
-            let text = name.get_untracked();
-            if text.trim().is_empty() {
-                return;
-            }
-            state.create_playlist(&text);
-            name.set(String::new());
+            log::info!("new playlist: the entry row was pressed");
+            state.start_new_playlist();
         }
     };
     let empty = {
         let state = state.clone();
         move || state.library().playlists.is_empty()
     };
-    // The field is controlled: what is typed has to be put into the signal
-    // itself, or `create` would read an empty name.
-    let fill = move |text: &str| name.set(text.to_owned());
     let rows = {
         let state = state.clone();
         move || {
@@ -895,56 +890,31 @@ fn playlists(state: AppState) -> impl IntoElement {
         view()
             .flex_col()
             .pb(px(24.0))
-            // 新建歌单: a hairline field, and the one pill that makes it.
-            // The inset is a margin: the ＋ is pressed, so the row it sits in
-            // carries no padding of its own (see docs/evidence/README.md,
-            // "the hit test").
+            // 新建歌单: one full-width row that opens the page for it. The
+            // row is the press target — nothing pressable sits inside it — and
+            // the field and the button live on that page, each in a row of its
+            // own (see docs/evidence/README.md, "the hit test").
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2p5()
+                    .min_h(px(52.0))
                     .mx_4()
-                    .my_3()
+                    .mt_3()
+                    .mb_2()
+                    .px_4()
+                    .rounded(move || px(radius()))
+                    .border_1()
+                    .border_color(move || sleeve().hair)
+                    .active(|s| s.bg(move || sleeve().s1))
+                    .on_press(start)
+                    .child(Icon::Plus.sized(18.0).text_color(move || sleeve().accent))
                     .child(
-                        view()
-                            .flex_1()
-                            .h(px(44.0))
-                            .px_3()
-                            .rounded(move || px(radius()))
-                            .bg(move || sleeve().s1)
-                            .border_1()
-                            .border_color(move || sleeve().hair)
-                            .child(
-                                input()
-                                    .value(name)
-                                    .placeholder("新建歌单")
-                                    .auto_correct(false)
-                                    .h(px(42.0))
-                                    .text_size(px(15.0))
-                                    .text_color(move || sleeve().text)
-                                    .on_change(fill)
-                                    .on_submit({
-                                        let create = create.clone();
-                                        move |_: &str| create()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .size(px(44.0))
-                            .flex_none()
-                            .rounded(px(999.0))
-                            .bg(move || sleeve().accent)
-                            .items_center()
-                            .justify_center()
-                            .active(|s| s.opacity(0.8))
-                            .on_press(create)
-                            .child(
-                                Icon::Plus
-                                    .sized(20.0)
-                                    .text_color(move || sleeve().on_accent),
-                            ),
+                        text("新建歌单")
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || sleeve().text),
                     ),
             )
             .child(when(empty, move || {
@@ -971,6 +941,172 @@ fn playlists(state: AppState) -> impl IntoElement {
                 },
             ))),
     )
+}
+
+/// 新建歌单: the name, and one full-width button that makes the playlist.
+///
+/// A screen of its own rather than a pill beside the field: the field and the
+/// button are each in a row of their own, inset with margins and carrying no
+/// padding over what is pressed — nsh 0.11.1's Android hit test shifts a
+/// pressable child of a padded container by that padding (see
+/// docs/evidence/README.md, "the hit test") — and the button is as wide as a
+/// thumb expects. The keyboard's own submit still works, as a second way.
+///
+/// A new playlist takes the track playing now with it: an empty playlist is
+/// something to fill later, and the listener is usually listening to the thing
+/// they want in it.
+pub fn new_playlist(state: AppState) -> impl IntoElement {
+    let name = signal(String::new());
+    // Said when the button is pressed with nothing in the field: no request
+    // goes out and no empty playlist is made.
+    let unnamed = signal(false);
+    let back = {
+        let state = state.clone();
+        move || {
+            state.set_route(Route::Main);
+            state.set_group(LibraryGroup::Playlists);
+        }
+    };
+    let create = {
+        let state = state.clone();
+        let back = back.clone();
+        move || {
+            let text = name.get_untracked();
+            let length = text.trim().chars().count();
+            log::info!("new playlist: the create button was pressed (name length {length})");
+            if text.trim().is_empty() {
+                unnamed.set(true);
+                return;
+            }
+            unnamed.set(false);
+            state.create_playlist(&text);
+            back();
+        }
+    };
+    // The field is controlled: what is typed has to be put into the signal
+    // itself, or `create` would read an empty name.
+    let fill = {
+        let unnamed = unnamed.clone();
+        move |text: &str| {
+            name.set(text.to_owned());
+            if !text.trim().is_empty() {
+                unnamed.set(false);
+            }
+        }
+    };
+    let cancel = {
+        let back = back.clone();
+        move || {
+            log::info!("new playlist: cancel was pressed");
+            back();
+        }
+    };
+    let submit = {
+        let create = create.clone();
+        move |_: &str| create()
+    };
+
+    view()
+        .flex_1()
+        .min_h_0()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .mx_2()
+                .mt_3()
+                .mb_2()
+                .child(icon_button(Icon::ChevronDown, {
+                    let back = back.clone();
+                    move || back()
+                }))
+                .child(
+                    text("新建歌单")
+                        .text_size(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || sleeve().text),
+                ),
+        )
+        .child(
+            view()
+                .flex_col()
+                .mx_4()
+                .mt_2()
+                .child(
+                    text("歌单名称")
+                        .text_size(px(12.0))
+                        .text_color(move || sleeve().muted),
+                )
+                .child(
+                    input()
+                        .value(name)
+                        .placeholder("比如：夜里听的")
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .h(px(48.0))
+                        .mt_1p5()
+                        .px_3()
+                        .rounded(move || px(radius()))
+                        .bg(move || sleeve().s1)
+                        .border_1()
+                        .border_color(move || sleeve().hair)
+                        .text_size(px(16.0))
+                        .text_color(move || sleeve().text)
+                        .on_change(fill)
+                        .on_submit(submit),
+                ),
+        )
+        .child(
+            view().mx_4().mt_5().child(
+                view()
+                    .w_full()
+                    .h(px(48.0))
+                    .rounded(move || px(radius()))
+                    .bg(move || sleeve().accent)
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.opacity(0.8))
+                    .on_press(create)
+                    .child(
+                        text("创建歌单")
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || sleeve().on_accent),
+                    ),
+            ),
+        )
+        .child(when(
+            {
+                let unnamed = unnamed.clone();
+                move || unnamed.get()
+            },
+            move || {
+                view().mx_4().mt_3().child(
+                    text("先给歌单起个名字")
+                        .text_size(px(13.0))
+                        .text_color(move || sleeve().muted),
+                )
+            },
+        ))
+        .child(
+            view().mx_4().mt_2().child(
+                view()
+                    .w_full()
+                    .h(px(48.0))
+                    .rounded(move || px(radius()))
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.bg(move || sleeve().s1))
+                    .on_press(cancel)
+                    .child(
+                        text("取消")
+                            .text_size(px(15.0))
+                            .text_color(move || sleeve().muted),
+                    ),
+            ),
+        )
 }
 
 /// One playlist of the list.
