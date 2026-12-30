@@ -496,3 +496,21 @@ fixture 后）、`m2d-settings-not-switched.png`（表单写 4534、已连接仍
 未验证 / 遗留：真实服务两端都未重测；1000 行左右没有滚到底（证明来自日志与 4 次 `search3`）；
 `测试连接` 的结果行在真机上不显示；一个不回答的 ping 会让 App 停在「正在连接 Sonust…」；
 锁屏卡片、通知栏按钮、耳机拔出、音频焦点、scrobble 离线重发、512 MiB 淘汰仍与上一轮相同。
+
+
+## M2-D 第二轮：真实服务复核（部分验证）
+
+真机（PCW + `192.168.31.245:41765`）上的第二次复核，原始输出在 `m2e-run.txt`。
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| vault 回归（`force-stop` 后重开） | **通过**：从 Keystore 读回连接，`library: 6 songs, 3 albums, 3 artists` | `m2e-run.txt` §1 |
+| `测试连接` 结果行 | **通过**：`✓ 连接正常`，表单指向别的服务器时是 `✓ 连接正常 · 还未切换`（上一轮「不画」未复现，未改代码） | `m2e-test-connection-ok.png`、`m2e-test-not-switched.png` |
+| `测试连接` 不切库 / 不重读库 | **通过**：fixture 多收到一次 `ping.view -> 200`，logcat 里 `library:` 仍只有一条 | `m2e-run.txt` §2 |
+| 切到真实服务（不 force-stop） | **连接成功**：`已连接 · st.pingfury.top · Sonust 0.1.0`，API Key 打码，凭据进 vault | `m2e-real-connected.png` |
+| 真实服务曲库 206 首 | **失败**：听页「无法连接服务器」，无 `library:` 行，重试一次同样 | `m2e-real-library-failed.png`、§3 |
+| 服务器侧 | **正常**（构建机上同一把 key）：`search3` 200 / 119622 字节 / 3.76 s，206 首歌、151 专辑、84 艺人 | §3 |
+
+未验证 / 未解决：真实服务的 206 首在设备上（根因未查明）；滚到 206 首列表末尾；这一轮没重跑播放 /
+缓存 / FLAC。环境备注：`com.miui.home` 这一轮在同一个 MediaCodec 崩溃上循环重启（同一故障地址
+`0x7f34642eb0`），会抢前台。

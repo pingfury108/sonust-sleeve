@@ -356,6 +356,17 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 | 应用图标 | **已完成**：Android 宿主接入自适应图标（纸白底 + 黑胶唱片，两圈纸白沟槽 + 琥珀标签，矢量 `ic_launcher_foreground.xml`），真机系统应用信息页已确认显示（`docs/evidence/m2c-icon-appinfo.png`）；纯 `nsh package` 路径未带图标 | 启动图仍待 M3；若需纯 nsh 路径图标另处理 |
 
 ### M2-D — 曲库读全，换服务器当场换库（已完成，真机验证）
+**第二轮（真实服务复核，部分验证）** —— `docs/evidence/m2e-run.txt`：`测试连接` 的结果行在这一版
+真机上是画出来的（`✓ 连接正常`，表单与已连接不同服务器时是 `✓ 连接正常 · 还未切换`），上一轮的
+「结果行不画」没有复现，也没有为此改代码；它不切库、不重读库（整个会话只有一条 `library:` 行）。
+把设置切到真实服务并按 `保存并连接`：**连接成功**（`已连接 · st.pingfury.top · Sonust 0.1.0`，
+凭据进 vault，没 force-stop），但 **曲库没读下来** —— 听页「无法连接服务器」，无 `library:` 行，
+重试同样失败。构建机上用同一把 key `curl search3` 是 200 / 3.76 s / 206 首歌 151 专辑 84 艺人，
+所以服务器正常，问题在 App 侧路径，**根因未查明，真实服务 206 首在真机上仍未验证**（候选：
+App 的 TLS 请求 + 分页走势、119 KB / 3.8 s 响应上的超时）。环境上也记一笔：这一轮 MIUI 桌面
+（`com.miui.home`）在同一条 MediaCodec 崩溃（同一故障地址）上反复重启，会把前台抢走，真机自动化
+每一步都要核对前台 Activity。
+
 
 - **分页读全库**：`search3` 一次最多 500 条（服务端 clamp），`Api::library` 原来只问一次，曲库超过
   500 首就被截断。`crates/sleeve-sonust/src/paging.rs` 的 `Pager` 是唯一的规则：每条列表各自记

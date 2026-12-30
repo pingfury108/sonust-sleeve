@@ -65,6 +65,14 @@ track / album id 做 key。真机同一个进程（pid 17613）里 1200 首 → 
 （那个队列是旧服务器的音乐），同一服务器换 key 不动队列，迟到的 ping / 库结果按 generation
 丢弃；`测试连接` 只测试、不切库，页面上写明「已连接 · <地址> · <服务器>」。逐项证据在
 `docs/evidence/m2d-run.txt` 与 `docs/evidence/m2d-*.png`。
+真实服务上的复核（第二轮，`docs/evidence/m2e-run.txt`）：把设置从 fixture 改成
+`https://st.pingfury.top` + 真实 API Key 后按 `保存并连接`，连接本身成功（`已连接 · st.pingfury.top ·
+Sonust 0.1.0`，凭据写进 Keystore vault，不用 force-stop），但 **曲库这一次没有读下来**：听页显示
+「无法连接服务器」，logcat 没有 `library:` 行，重试一次也一样。同一把 key 从构建机上直接
+`curl search3` 是 200 / 119622 字节 / 3.76 秒，206 首歌、151 专辑、84 艺人 —— 服务器没问题，
+**真实服务的 206 首在真机上仍未验证，原因尚未查明**。同一轮还确认了：`测试连接` 的结果行在真机上
+是画出来的（`✓ 连接正常` / `✓ 连接正常 · 还未切换`，上一轮「不画」未能复现），并且它不切库、不重读库。
+
 
 曲库「歌曲」按拼音读（`crates/sleeve-core/src/sort.rs`，`pinyin` 0.11）：服务器把 206 首歌按自己的
 顺序给出来，拉丁字母全在前、中文从第 40 行才开始，读起来像是「中文歌没进来」；Sleeve 不改服务器

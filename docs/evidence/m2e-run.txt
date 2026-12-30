@@ -1,0 +1,124 @@
+M2-D device run, second pass: the real service (https://st.pingfury.top)
+=======================================================================
+
+Machine: PCW (pfy-pcw), checkout /data/rdev/sonust-sleeve reset to ef46ff9.
+Device:  adb serial 192.168.31.245:41765 (MIX 4 / 2106118C, 1080x2400, MIUI 14 / Android 14).
+Build:   the APK already on the phone from the previous round (built 21:10 from ee4d893;
+         ef46ff9 is documentation only, no source change between them).
+
+The real API key was read from a file into a shell variable on the phone-driving side
+and handed to `adb shell input text`; it is never echoed, never in a log, never in this
+file and never in the screenshots (the settings field shows dots). The fixture's own
+credentials (`admin` / `fixture-api-key`) are test values the repository ships.
+
+0. Two fixtures and one environment problem
+-------------------------------------------
+Fixtures still bound on the LAN (adb reverse does not carry data on this TCP serial,
+docs/evidence/m2c-run.txt §0): fixture A `0.0.0.0:4533` (logs /tmp/m2d-fx-a.log),
+fixture B `0.0.0.0:4534` (/tmp/m2d-fx-b.log). The phone's saved connection at the start
+was fixture B (`http://192.168.31.235:4534`).
+
+Environment problem found this round, not a Sleeve fault: **com.miui.home (the MIUI
+launcher) crash-loops.** Every time the launcher resumes it dies on the same fault as
+the MediaCodec bug of earlier rounds:
+
+    F/DEBUG : Cmdline: com.miui.home
+    F/DEBUG : pid: 10616, tid: 10716, name: SoundDecoder_1  >>> com.miui.home <<<
+    F/DEBUG : signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x0000007f34642eb0
+    F/DEBUG : #00 pc 000000000003eeb0  /system/lib64/libunwindstack.so
+
+Same address as the app-side crash diagnosed in m2b2-real-playback.txt — it is the ROM,
+not Sleeve, and it hits the launcher too. Consequence for automation: a tap outside
+Sleeve (or a BACK key that leaves the activity) brings the launcher up and the crash
+loop then steals the foreground within a second or two. 336 crashes in the capture
+window. Everything below was therefore done with checks that the front activity is
+`top.pingfury.sleeve/.MainActivity` before and after each tap.
+
+1. The vault still connects (regression)
+----------------------------------------
+    $ adb shell am force-stop top.pingfury.sleeve && adb shell am start -n top.pingfury.sleeve/.MainActivity
+    I/nsh ( 1508): sleeve_ui::state: library: 6 songs, 3 albums, 3 artists
+    听 page: Golden Harbor / Paper Harbor / Slow Harbor
+
+The app came up on the connection stored in the Keystore vault (fixture B); the settings
+form was filled from the vault (API key masked, 16 dots = the fixture key). Vault, HTTP
+fixture end to end and the library read all still work.
+
+2. 测试连接 — the result line DOES draw this round (previous round said it did not)
+----------------------------------------------------------------------------------
+Tap `测试连接` (device 168 1305) on the settings page, 3 s later:
+
+    ✓ 连接正常 · 还未切换      (m2e-test-not-switched.png)
+
+and that is the right sentence: the form said `http://192.168.31.235:4533` while the
+line above it said `已连接 · 192.168.31.235:4534 · Sonust 0.1.0`. A second test with the
+form equal to the connected server gives the short form:
+
+    ✓ 连接正常                 (m2e-test-connection-ok.png)
+
+A screenshot taken immediately after the tap (no sleep) also shows the line, so last
+round's "the result line does not draw" is **not reproducible** on this build; nothing
+was changed to fix it and no fix is claimed.
+
+The test does not switch or reload the library — the proof is the log, which has one
+`library:` line for the whole session (from the app start at 21:18:18) across two
+successful tests, while fixture A's log got the extra `GET /rest/ping.view -> 200`
+(line 5 of /tmp/m2d-fx-a.log):
+
+    $ adb logcat -d | grep -c "library: 6 songs"      -> 1
+    $ grep -c ping.view /tmp/m2d-fx-a.log             -> 5  (4 before the taps)
+
+3. Switching to the real service: ping ok, library load FAILED (not resolved)
+-----------------------------------------------------------------------------
+Filled 设置 with `https://st.pingfury.top`, `admin`, and the real API key (typed from
+the file, masked on screen), then `保存并连接` (device 540 1469) with the app in front
+the whole time — no force-stop, no restart. 15 s later:
+
+    settings page:  已连接 · st.pingfury.top · Sonust 0.1.0     (m2e-real-connected.png)
+    听 page:        安静地播放自己的唱片 / 无法连接服务器        (m2e-real-library-failed.png)
+    logcat:         no new `library:` line (only the two fixture ones, 21:22:59 / 21:26:30)
+
+So the switch itself worked — the connection was saved to the vault, the ping to the
+real service succeeded, and the settings page stopped naming the fixture (this is the
+`已连接 · <address> · <server>` line of ee4d893 doing its job). But the library that
+follows the ping never landed: the app went to its "无法连接服务器" state, and a second
+attempt after tapping 「检查服务器地址」 (`保存并连接` again, same result, 16 s) also
+produced no `library:` line.
+
+The server itself is healthy — asked directly from PCW with the same key (never
+printed), one request, exactly what the app sends:
+
+    $ curl -s "https://st.pingfury.top/rest/search3?apiKey=…&v=1.16.1&c=sleeve&f=json
+               &query=&songCount=500&albumCount=500&artistCount=500"
+    curl search3: 200 119622 3.759340s
+    server: 0.1.0 songs 206 albums 151 artists 84
+
+    Expected on the phone, had the load completed:
+    I/nsh: sleeve_ui::state: library: 206 songs, 151 albums, 84 artists
+
+Not verified therefore: the 206-song library on the device, the 拼音 first screen from
+the real service, and the end of the list. **Still open, root cause not found**: the
+real library load fails after a successful ping while the same request answers in
+3.8 s from the build machine (candidates not yet tested: the app's own request over TLS
+with the paged `Pager` walk, a timeout on a 119 KB / 3.8 s response, the 84-artist /
+151-album pages). The device is left connected to the real service (vault holds
+`https://st.pingfury.top`), which is the state the round asked for; the fixture
+credentials are no longer saved.
+
+4. Files beside this one
+------------------------
+    m2e-test-not-switched.png     ✓ 连接正常 · 还未切换 under a form naming another server
+    m2e-test-connection-ok.png    ✓ 连接正常 with the form equal to the connected server
+    m2e-real-connected.png        已连接 · st.pingfury.top · Sonust 0.1.0, API key masked
+    m2e-real-library-failed.png   听: 安静地播放自己的唱片 / 无法连接服务器
+
+5. Not verified this round (all real gaps)
+------------------------------------------
+* The real service's 206 songs on the device (see §3) — the library load failed.
+* Scrolling to the end of a 206-song list, though the 1200-song fixture case was proven
+  in docs/evidence/m2d-run.txt §2.
+* Playback, cache and the FLAC path were not re-exercised this round; the previous
+  rounds' evidence stands for them.
+* Still open from earlier rounds: lock screen card, tapping notification buttons,
+  headphone unplug / audio focus, scrobble outbox offline resend, 512 MiB eviction,
+  and the ping-with-no-timeout finding.
