@@ -1,0 +1,122 @@
+M2-B: default MP3 mirror + disk cache — device run on the real phone
+======================================================================
+
+Machine: PCW (pfy-pcw), device 192.168.31.245:41765 (MIX 4 / 2106118C,
+1080x2400, density 440), Android 16 / MIUI. Build and install:
+
+  scripts/android-app.sh                      -> BUILD SUCCESSFUL, app-debug.apk (37 MB)
+  adb install -r app-debug.apk                -> Success
+  adb shell wm size / wm density              -> 1080x2400, 440 (2.75x)
+
+Two servers were used: the repository's fixture on http://127.0.0.1:4533
+(+ `adb reverse`) with its own throwaway credentials, and the real server
+https://st.pingfury.top with an API key kept outside the repository
+(/tmp/sleeve-real-api-key on the workstation, copied to the PCW as
+~/.sleeve-key, mode 600, read into a shell variable and typed into the
+settings form with `adb shell input text`, never echoed to a log or a file).
+The key never appears in this file: the checks below print counts, not values.
+
+1. The server side, measured from the workstation (curl, key from a variable)
+
+  tr-45  期待爱  30 s, mp3 original        513 107 bytes
+  tr-12  背对背拥抱 30 s, mp3 original     786 692 bytes
+  tr-124 想去海边 122 s, lossless original
+     format=mp3 : HTTP 206, content-type audio/mpeg, content-range .../4 912 292, head 49443303 (ID3)
+     no format  : HTTP 206, content-type audio/flac, content-range .../23 892 484, head 664c6143 (fLaC)
+
+  So the MP3 mirror is what Sleeve now asks for by default, and it is ~5x smaller.
+
+2. Fixture: the cache is written, and its keys carry no credential
+
+  Play one song (曲库 -> 歌曲 -> first row, tr-1), 14 s:
+
+    dumpsys media_session: state=PLAYING(3), metadata andata I, 坂本龍一, Slow Harbor
+    fixture log: GET /rest/stream.view -> 200, 1323044 bytes
+                 scrobble: tr-1 at 1798606878 (submission=true)
+
+  Cache on the device, `adb shell run-as top.pingfury.sleeve`:
+
+    cache/audio/0/ ... .exo                              (spans, 1 323 044 bytes each)
+    databases/exoplayer_internal.db  keys (strings):
+      S>sleeve:v1:c94cafa6249b601a:tr-1:mp3
+      S>sleeve:v1:c94cafa6249b601a:tr-2:mp3
+      S>sleeve:v1:c94cafa6249b601a:tr-3:mp3
+      S>sleeve:v1:c94cafa6249b601a:tr-4:mp3
+      S>sleeve:v1:c94cafa6249b601a:tr-5:mp3
+
+  Why five: the track playing is cached as it is read, Media3's LoadControl
+  (min 30 s / max 120 s) reads the next items of the playlist ahead into the
+  *same* cache, and Sleeve's own prefetch adds the first 1 MiB of the next
+  track (one span of 1 045 214 bytes). With 30 s fixture tracks 120 s is four
+  tracks; on the real server (3-5 minute tracks) it is the rest of the track
+  playing plus the head of the next one.
+
+  Credential in the cache:
+
+    strings databases/exoplayer_internal.db | grep -c fixture-api-key   -> 0
+    grep -rc fixture-api-key cache/audio                                -> 0
+    adb logcat -d | grep -c <api key>                                   -> 0
+
+  The keys are `sleeve:v1:<scope>:<track>:mp3`: revision, a hash of
+  (server, user), the track id and the format. Neither the URL nor the key is
+  anywhere in them — see m2b-cache-settings.png for the settings page line
+  ("已缓存 4.4 MB" / "清除缓存") that reads the cache's size.
+
+3. Real server: connection, library, cache scope
+
+  Settings page: https://st.pingfury.top, admin, API key (32 dots, masked),
+  测试连接 -> "✓ 连接正常" (m2b-real-settings-tested.png). 保存并连接, then
+  force-stop and start again: the app reconnects from the encrypted store and
+  loads the real library with its own artwork (m2b-real-library.png),
+  "Always Online 林俊杰 · JJ陆 3:45" and so on.
+
+  The cache index gained the real library's scope next to the fixture's:
+
+    S>sleeve:v1:e446d95cb16d9e6d:tr-1:mp3      (real server)
+    S>sleeve:v1:c94cafa6249b601a:tr-1:mp3      (fixture)
+
+  — the same track id on two servers does not share a cache entry, and
+  neither the addresses nor the key are on disk. Counts with the real key:
+
+    cache index    -> 0
+    cached audio   -> 0
+    adb logcat -d  -> 0
+
+4. What is NOT verified: playing a real track on the phone
+
+  Tapping a song in the real library kills the process, twice, the same way:
+
+    Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x7f34642eb0
+    in tid 20573 (ExoPlayer:Playb), pid 18636 (top.pingfury.sleeve)
+    backtrace: #00 pc 000000000003eeb0  /system/lib64/libunwindstack.so
+    (the unwinder itself faults: "1 total frames"; the fault address is the
+    program counter, i.e. the player thread jumped to a page it may not
+    execute)
+
+  It happens on the second tap after the app has loaded the real library;
+  the first crash appeared at 13:05:22 and the repeat at 13:07:56, both in
+  `ExoPlayer:Playb…`. Fixture playback (plain HTTP, a 30 s WAV) played for
+  twenty minutes with the same build and the same code path, so what differs
+  is the real stream: HTTPS/TLS and the MP3 decoder. The cause was not found
+  in this round — the crash kills the process before the cache holds anything
+  of the real track — so on the device:
+
+    * real track PLAYING / progress:            NOT verified
+    * MP3 (ID3) bytes in the cache from the app: NOT verified
+    * cache hit / offline replay of a full track: NOT verified
+      (the fixture track was cached in full — 1 323 044 bytes — but the
+       fixture was never stopped to replay it from the cache)
+
+  Everything before playback on the real server (connect, library, covers) is
+  verified above; the cache mechanism itself is verified on the fixture, whose
+  keys and byte counts come from the same code.
+
+5. Regression
+
+  Keystore vault: unchanged and still used — the connection was migrated to
+  the real server through the settings page, the app was force-stopped twice
+  and came back connected both times. `shared_prefs/sleeve_vault.xml` still
+  holds one base64 blob per key.
+
+  Fixture end to end: connect, library, play, lyrics, scrobble, queue — the
+  same as M2-A, re-run in this round (section 2 above).

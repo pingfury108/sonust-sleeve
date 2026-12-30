@@ -63,10 +63,10 @@ final class PlaybackCache {
     static final long PREFETCH_BYTES = 1024L * 1024;
 
     /** How long a prefetch waits for the playing track to be comfortably ahead. */
-    private static final long PREFETCH_PATIENCE_MS = 30_000;
+    private static final long PREFETCH_PATIENCE_MS = 60_000;
 
     /** How often it looks whether the playing track has got ahead enough. */
-    private static final long PREFETCH_POLL_MS = 500;
+    private static final long PREFETCH_POLL_MS = 1_000;
 
     /** The folder under the app's cache directory. */
     private static final String DIR = "audio";
@@ -183,7 +183,9 @@ final class PlaybackCache {
      *
      * @param key the cache key the app gave the track (never the URL)
      * @param url the stream URL, used for the request only
-     * @param ready whether the player can spare the bandwidth now
+     * @param ready whether the player can spare the bandwidth now — asked on
+     *     the prefetch thread, so it must read a flag and not the player
+     *     (ExoPlayer is bound to the thread that made it)
      */
     void prefetch(String key, String url, Ready ready) {
         if (key == null || key.isEmpty() || url == null || url.isEmpty()) {
@@ -252,7 +254,10 @@ final class PlaybackCache {
 
     /** Whether the player can spare the bandwidth for a prefetch right now. */
     interface Ready {
-        /** True when the track playing now is buffered far enough ahead. */
+        /**
+         * True when the track playing now is buffered far enough ahead. Called
+         * on the prefetch thread: it reads a flag, it does not ask the player.
+         */
         boolean canSpare();
     }
 }

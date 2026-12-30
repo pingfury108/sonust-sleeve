@@ -58,6 +58,30 @@ nsh 仍固定在 **0.11.1**：这一版在 Android 上会把「带 padding 的�
 **容器自己不带 padding 去装可点的子元素**，要内侧留白就用 margin。细节见
 `docs/PLAN.md` §4 与 `docs/evidence/README.md` 的「命中偏移」一节。
 
+### M2-B：默认 MP3 镜像与弱网缓存（本轮）
+
+真实服务上量到的差别：同一首歌的原始文件可以是 23.9 MB 的 FLAC，而 `format=mp3` 的镜像只有
+4.9 MB。所以**每个流地址现在默认带 `format=mp3`**（不带 `maxBitRate` —— 实测服务器忽略它，
+仍返回同一个文件），播放器不假设 content-type。
+
+Android 宿主把放过的音频**留在手机上**：Media3 `SimpleCache`（512 MiB、LRU）挡在所有流前面，
+缓冲调大到 min 30 s / max 120 s，并且预取下一首的前 1 MiB（当前这首缓冲 ≥ 20 s 才动手）。
+**缓存 key 不是 URL** —— 流 URL 的 query 里带着 API Key，而缓存的 key 会写进文件名和索引：
+key 由「版本 + 库的哈希 + 曲目 id + 格式」组成（`sleeve:v1:<scope>:tr-33:mp3`），真机实测
+缓存索引里有 `c94cafa6249b601a`（fixture）与 `e446d95cb16d9e6d`（真实服务）两套 scope，
+同一首 `tr-1` 互不混淆；`grep -c` 在索引、缓存音频、logcat 里都数不到 API Key。
+设置页多了一行「已缓存 x MB」和「清除缓存」（`cache.stats` / `cache.clear`），主界面仍然没有
+任何技术信息。
+
+**真机已验证**：fixture 上缓存真的写盘、key 无凭据、scrobble 仍出现；真实服务上「测试连接 →
+连接正常」（Key 打码）、曲库与真实封面加载、缓存换到真实服务的 scope。
+**未验证（如实记录）**：在真机上**播放真实曲目会崩** —— 两次都在点歌后
+`Fatal signal 11 (SIGSEGV) in tid … (ExoPlayer:Playb…)`，本轮没查出原因（同一份代码在
+fixture 的明文 HTTP + WAV 上放了二十分钟没事，差别是 HTTPS 与 MP3 解码），所以真实曲目的
+`PLAYING`、缓存里的 MP3（ID3）字节、缓存命中/离线重放都**没有**验证。细节见
+[`docs/evidence/m2b-cache-run.txt`](docs/evidence/m2b-cache-run.txt) 与
+`docs/evidence/m2b-*.png`。
+
 ### M0B
 
 真机上实测通过（证据与原始输出在 [docs/evidence/README.md](docs/evidence/README.md)）：

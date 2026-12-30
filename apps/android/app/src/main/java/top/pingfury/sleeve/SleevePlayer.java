@@ -110,6 +110,14 @@ final class SleevePlayer implements Player.Listener {
      */
     private static final long SPARE_AHEAD_MS = 20_000;
 
+    /**
+     * Whether the track playing is buffered far enough ahead to spare the
+     * bandwidth. Written on the main thread, read by the prefetcher: ExoPlayer
+     * answers only on the thread that made it, so the prefetcher must not ask
+     * it — it reads this instead.
+     */
+    private volatile boolean spare;
+
     private final PlaybackCache audio;
 
     private SleevePlayer(Context context) {
@@ -287,12 +295,15 @@ final class SleevePlayer implements Player.Listener {
             audio.stopPrefetch();
             return;
         }
-        audio.prefetch(item.optString("ck", ""), item.optString("url", ""), this::canSpare);
+        audio.prefetch(item.optString("ck", ""), item.optString("url", ""), () -> spare);
     }
 
-    /** Whether the track playing now is buffered far enough to spare the bandwidth. */
-    private boolean canSpare() {
-        return player.getPlaybackState() == Player.STATE_READY
+    /**
+     * Notes whether the track playing is buffered far enough ahead to spare
+     * the bandwidth. Main thread only — this is where the player is asked.
+     */
+    private void noteBuffer() {
+        spare = player.getPlaybackState() == Player.STATE_READY
                 && player.getTotalBufferedDuration() >= SPARE_AHEAD_MS;
     }
 
@@ -310,6 +321,7 @@ final class SleevePlayer implements Player.Listener {
             persistThrottled();
         }
         // A new track is next: fetch its beginning while this one plays.
+        noteBuffer();
         if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_TIMELINE_CHANGED)) {
             prefetchNext();
         }
@@ -505,6 +517,9 @@ final class SleevePlayer implements Player.Listener {
                     ticking = false;
                     return;
                 }
+                // On a clock of its own: while a track plays nothing else
+                // tells this class how far ahead the buffer has got.
+                noteBuffer();
                 persistNow();
                 main.postDelayed(this, PERSIST_EVERY_MS);
             }

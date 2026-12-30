@@ -102,6 +102,21 @@ pause/play` 与 `input keyevent 87/88`（下一首 / 上一首）真实改变系
   耳机拔出 / 音频焦点），以及 `新建歌单` 旁边那个 ＋ 药丸在真机上点不动（输入框 + 键盘回车
   可以建）——逐条列在 `docs/evidence/README.md`「M2-A 第三轮」。
 
+### M2-B — 弱网（本轮第一半：默认 MP3 镜像与磁盘缓存）
+
+| 项 | 位置 | 状态 |
+|---|---|---|
+| 默认 MP3 镜像 | `sleeve-sonust::Target::stream_url` | 完成：每个流地址带 `format=mp3`，不设 `maxBitRate`（真实服务器忽略它）；http/https 都支持；单元测试与 fixture 测试覆盖 |
+| 缓存 key（无凭据） | `Target::cache_key` | 完成：`sleeve:v1:<scope>:<track>:mp3`，scope 是 (server, user) 的 FNV-1a 哈希。URL 里的 apiKey 不进文件名/索引；两套库的 `tr-1` 互不混淆。真机实测索引里数不到 API Key |
+| 磁盘缓存 | `apps/android/…/PlaybackCache.java` | 完成：`SimpleCache` + `LeastRecentlyUsedCacheEvictor(512 MiB)`，`CacheDataSource` 挡在所有流前，key 由 `MediaItem.setCustomCacheKey` 交给缓存，`CacheKeyFactory` 只认这个 key，没有 key 时用「去掉 query 的路径」的哈希，绝不使用带凭据的 URL |
+| 弱网缓冲与预取 | `SleevePlayer.java` | 完成：`DefaultLoadControl` min 30 s / max 120 s，起播 2.5 s；Media3 自身的读前（会写进同一份缓存）+ 1 MiB 的下一首预取（当前曲缓冲 ≥ 20 s 才启动，读的是主线程维护的标志位——ExoPlayer 不能跨线程问） |
+| 设置页缓存入口 | `sleeve-ui` + `CacheBridge.java` | 完成：`cache.stats` / `cache.clear`，设置页显示「已缓存 x MB」与「清除缓存」；主界面不显示 |
+| **真机验证** | `docs/evidence/m2b-cache-run.txt` | **部分**：fixture 缓存写盘 / key 无凭据 / scrobble 通过；真实服务连接、真实曲库与封面、真实 scope 通过。**在真机上播放真实曲目会崩**（`SIGSEGV`，线程 `ExoPlayer:Playb…`，两次复现，原因未查明）—— 因此真实曲目的 `PLAYING`、缓存里的 MP3 字节、离线重放**未验证** |
+
+**M2-B 剩下的**：上面那个真实曲目播放崩溃（下轮第一件事：分清是 HTTPS 栈、MP3 解码还是
+缓存数据源）；离线重放的真机验证（fixture 的整首已缓存，但还没停掉 fixture 复放过）；
+缓存淘汰与「清除缓存」在真机上的效果；下载与离线（真正的离线列表）。
+
 ### M3 — 打磨
 
 - 转场、手势（迷你播放器上滑打开正在播放）、大屏与折叠屏布局、无障碍。

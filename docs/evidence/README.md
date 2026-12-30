@@ -44,6 +44,10 @@
 | `m2a-vault-connected.png` | M2-A：迁移并重新连接后的「听」页 |
 | `m2a-playlist-detail.png` | M2-A 第二轮：从曲库「歌单」点开的歌单页（夜里的歌，3 首；播放 / 把正在播放加入 / 删除这个歌单，行尾 ☆ + ×） |
 | `m2a-album-play-pill.png` | M2-A 第二轮：专辑页（Hollow Chapel）与 y 1055–1130 的「播放」药丸 —— 命中断言用的那一张 |
+| `m2b-cache-run.txt` | M2-B：服务器端的 FLAC vs MP3 镜像实测、fixture 缓存写盘与 key、真实服务的连接 / 曲库 / scope、以及真实曲目播放的 SIGSEGV |
+| `m2b-cache-settings.png` | M2-B：设置页的「已缓存 4.4 MB」与「清除缓存」（主界面没有这些） |
+| `m2b-real-settings-tested.png` | M2-B：真实服务 `https://st.pingfury.top` + `admin` + 打码的 API Key，测试连接「✓ 连接正常」 |
+| `m2b-real-library.png` | M2-B：从真实服务加载的曲库（Always Online 林俊杰 3:45、Linkin Park 等，封面也是真的） |
 
 ## M0B 实测：Android 宿主 + Media3 的后台播放
 
@@ -350,3 +354,32 @@ adb shell am force-stop top.pingfury.sleeve
 adb shell am start -n top.pingfury.sleeve/top.pingfury.sleeve.MainActivity
 # 5) 收藏 / 歌单 / 歌词 / 队列编辑：曲库→歌单→打开→播放；正在播放页看歌词层与星标
 ```
+
+## M2-B：默认 MP3 镜像与磁盘缓存（第一轮，真机）
+
+原始输出与命令见 [`m2b-cache-run.txt`](m2b-cache-run.txt)，截图是 `m2b-*.png`。
+
+**真机通过的**：
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 默认 `format=mp3` | 服务器端实测：`tr-124` 原始 FLAC 23 892 484 字节，`format=mp3` 4 912 292 字节（ID3）；曲目 `tr-45` 30 秒 513 107 字节 | `m2b-cache-run.txt` §1 |
+| 缓存真的写盘 | `cache/audio/*/*.exo`，索引里有 `sleeve:v1:c94cafa6249b601a:tr-1..tr-5:mp3`；一次播放把后面几首也读了进来（Media3 的读前 + 1 MiB 预取） | §2 |
+| 缓存 key 无凭据 | `grep -c` 数 API Key：缓存索引 **0**、缓存音频 **0**、logcat **0**；fixture 与真实服务是两套 scope（`c94cafa6249b601a` / `e446d95cb16d9e6d`），同一首 `tr-1` 不混 | §2、§3 |
+| 设置页缓存入口 | 「已缓存 4.4 MB」→ 播放后「已缓存 9.4 MB」+「清除缓存」药丸 | `m2b-cache-settings.png` |
+| 真实服务连接 | `https://st.pingfury.top` + `admin` + 32 位 API Key（界面打码）→「✓ 连接正常」，保存后 force-stop 重开仍连上 | `m2b-real-settings-tested.png`、§3 |
+| 真实曲库 | 曲库页加载真实曲目与真实封面（Always Online 林俊杰 3:45 等） | `m2b-real-library.png` |
+| 回归 | Keystore vault 仍加密并跨 force-stop 保留；fixture 端到端（连接 / 曲库 / 播放 / 歌词 / scrobble）重跑通过 | §2、§5 |
+
+**真机暴露、本轮没修好的问题**：在真实曲库上点一首歌，进程被 **SIGSEGV** 打死——
+`Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x7f34642eb0 in tid … (ExoPlayer:Playb…)`，
+两次复现（13:05:22 与 13:07:56），unwinder 自己也挂（`1 total frames`）。同一份 APK 在 fixture
+（明文 HTTP + WAV）上连续放二十分钟没有任何问题，差别是真实流的 HTTPS 与 MP3 解码。原因还没
+查到，下一轮第一件事是把它分开（先用 https + WAV，再用 http + MP3）。因此——
+
+**仍然没有验证的**：
+
+- 真实曲目在真机上的 `PLAYING` 与进度推进；
+- 缓存里真的是 MP3（ID3/MPEG 帧头）而不是回落文件；
+- 缓存命中与离线重放（fixture 的整首 1 323 044 字节已经缓存，但没有停掉 fixture 复放一次）；
+- 缓存淘汰到上限的行为与「清除缓存」在真机上的效果（按钮点了但没复看）。
