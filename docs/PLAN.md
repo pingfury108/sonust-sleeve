@@ -167,8 +167,7 @@ MediaCodec**：Sleeve 在应用进程里自己解码（见上表）。
 - **这一轮的真机环境事实**：PCW 重启后 `adb reverse tcp:4533 tcp:4533` 虽被接受但数据不通（app
   在 `127.0.0.1:4533` 上什么都拿不到），fixture 因此改绑 `0.0.0.0:4533`、用 PCW 的局域网地址
   `http://192.168.31.235:4533`（`docs/evidence/m2c-run.txt` §0）。
-- **仍未做**：在设置页换服务器后（`测试连接` 通过、`已连接` 显示），曲库列表这一次会话里没有
-  换掉，要 `am force-stop` 重开才读到新服务器的库（本轮记录，未查、未修）。
+- ~~**仍未做**：换服务器后曲库这一次会话里没有换掉~~ —— 见下面的 M2-D，已查明并修好。
 
 ### M3 — 打磨
 
@@ -355,3 +354,30 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 | nsh 版本漂移 | CLI 与 crates 都固定在 0.11.1 | 升级时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`、本文 §4 与 §3 |
 | 中文字体与排版 | Android 系统字体与设计稿的 SF Pro / PingFang 不同 | 主题不写死字体，跟随系统；M3 再调字重与行高 |
 | 应用图标 | **已完成**：Android 宿主接入自适应图标（纸白底 + 黑胶唱片，两圈纸白沟槽 + 琥珀标签，矢量 `ic_launcher_foreground.xml`），真机系统应用信息页已确认显示（`docs/evidence/m2c-icon-appinfo.png`）；纯 `nsh package` 路径未带图标 | 启动图仍待 M3；若需纯 nsh 路径图标另处理 |
+
+### M2-D — 曲库读全，换服务器当场换库（已完成，真机验证）
+
+- **分页读全库**：`search3` 一次最多 500 条（服务端 clamp），`Api::library` 原来只问一次，曲库超过
+  500 首就被截断。`crates/sleeve-sonust/src/paging.rs` 的 `Pager` 是唯一的规则：每条列表各自记
+  offset，一页为空、或一整页没有新 id（服务器不认 offset，把第一页又发一次）就结束，另有
+  `MAX_PAGES = 64` 兜底；一页一条列表都不多时就一次请求把三种一起走完。`Client::search_all` 与
+  `Api::search_all` 都走这条规则（后者是异步驱动，同一份 `Pager`）。fixture 的 `search3` 支持
+  `songOffset`/`albumOffset`/`artistOffset`（艺人 id 在整张列表上编号，翻页不会错位）。第一页失败
+  照旧是错误；后面某一页失败就用手上已有的页停下（`paging::walk`），不会把屏幕清空。
+- **「保存并连接后曲库还是旧的」的根因**：不是网络，也不是状态层。nsh 0.11.1 的虚拟列表复用
+  cell，cell 的内容只建一次、只有**绑定**会重跑；`歌曲` 与 `专辑` 的行当时用
+  `track.title.clone()` 这类「建的时候读一次」的值，所以换库后只有封面（走绑定）与数量变了。
+  现在两页的每一行都是读「cell 当前下标那一条」的闭包（封面、字母标记、底色、标题、副标题、时长、
+  是否在放、收藏星标、「加入队列」的目标），并按 track / album id `.key_at(...)`。
+- **换服务器**：`connect()` 现在有 generation（每次连接 +1，迟到的 ping / 库结果丢掉）和 identity
+  （server + user）：换服务器立刻清空曲库、收藏、歌词缓存并把队列停掉（那个队列是旧服务器的音乐，
+  宿主收到空 plan 会 `player.stop()`），同一服务器只换 key 则保留队列；`route` 回到 Main，
+  专辑页 / 歌单页的结果只在仍停在该页时才落地。`测试连接` 不碰连接与曲库；设置页的已连接一行现在写
+  `已连接 · <地址> · <服务器>`，地址去掉 scheme（`state::address_of`）。
+- **真机（fixture，PCW + 192.168.31.245:41765）**：fixture A 150 专辑 × 8 首 = 1200 首，
+  logcat `library: 1200 songs, 150 albums, 8 artists`，fixture 收到 3 张满页 + 1 张空页的
+  `search3`；切到 fixture B（6 首）同一个 pid 17613，`library: 6 songs, 3 albums, 3 artists`，
+  曲库 → 歌曲正好 6 行，没有旧库残留（`docs/evidence/m2d-run.txt` §2/§3、`m2d-*.png`）。
+- **未验证**：真实服务这轮没有 key（`/tmp/sleeve-real-api-key` 已不在），所以真实服务 206 首与真实
+  服务切换都没重测；`测试连接` 结果显示这一行在真机上没画出来（ping 确实发了），措辞改动未经目视
+  确认；一个不回答的 ping 会让 App 停在「正在连接 Sonust…」（本轮发现，未修）。

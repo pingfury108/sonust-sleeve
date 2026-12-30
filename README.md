@@ -49,6 +49,23 @@ M2-A（Keystore 凭据、跨进程恢复队列与进度、收藏、真实歌单�
 仍缺的：`am kill`、通知栏按钮直接点按、锁屏卡片、耳机拔出与音频焦点、scrobble 待发队列的
 离线重发（只有单元测试）。
 
+**M2-D：曲库读全，换服务器当场换库。** `search3` 一次最多给 500 条，超过就是好几页：
+`crates/sleeve-sonust/src/paging.rs` 的 `Pager` 按 `songOffset`/`albumOffset`/`artistOffset`
+翻页（空页或整页没有新东西就停 —— 不认 offset 的服务器因此不会死循环，另有一个页数上限），
+阻塞客户端与 App 自己的客户端走同一条规则；fixture 也认 offset 了。真机上 150 专辑 × 8 首 =
+1200 首一次读全（logcat `library: 1200 songs, 150 albums, 8 artists`，fixture 收到 3 页 + 1 张
+空页的 `search3`）。
+
+上一轮留下的「保存并连接后曲库还是旧的」查到了：nsh 0.11.1 的虚拟列表会复用 cell，而 cell 的
+内容只建一次，只有**绑定**会跟着变。歌曲与专辑两页的行原来把曲名当普通字符串传进去，所以换库后
+只有封面（走绑定）变、字不变。「歌曲」与「专辑」的每一行现在都是读「当前下标的那一条」的绑定，并按
+track / album id 做 key。真机同一个进程（pid 17613）里 1200 首 → 6 首，没有重启。
+
+换服务器的语义也分清楚了：连接有 generation 和 identity —— 换服务器立刻清空旧库并停掉队列
+（那个队列是旧服务器的音乐），同一服务器换 key 不动队列，迟到的 ping / 库结果按 generation
+丢弃；`测试连接` 只测试、不切库，页面上写明「已连接 · <地址> · <服务器>」。逐项证据在
+`docs/evidence/m2d-run.txt` 与 `docs/evidence/m2d-*.png`。
+
 曲库「歌曲」按拼音读（`crates/sleeve-core/src/sort.rs`，`pinyin` 0.11）：服务器把 206 首歌按自己的
 顺序给出来，拉丁字母全在前、中文从第 40 行才开始，读起来像是「中文歌没进来」；Sleeve 不改服务器
 的数据，只把「歌曲」这一页按读法排（爱 ai → Always al… → 把 ba → 背 bei），专辑与歌单页保持
@@ -205,8 +222,8 @@ nsh --version   # nsh 0.11.1
 ```sh
 cargo check --workspace --all-targets
 cargo test --workspace
-# sleeve-core 57、sleeve-fixture 20、sleeve-sonust 38 + 13（对 fixture 的真 HTTP）、
-# sleeve-store 11、sleeve-ui 19 —— 共 158 项
+# sleeve-core 64、sleeve-fixture 22、sleeve-sonust 46 + 16（对 fixture 的真 HTTP）、
+# sleeve-store 11、sleeve-ui 38 —— 共 197 项
 nsh check                                  # 校验 nsh.json / capabilities 与 Rust crate
 ```
 

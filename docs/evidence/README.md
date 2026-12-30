@@ -475,3 +475,24 @@ WAV 流交给 ExoPlayer（WAV 不需要任何 codec）。不是 MP3 的流原样
 会话里曲库列表没有换掉，要 `am force-stop` 重开才读到新服务器的库（本轮只记录，未查未修）；
 真实服务上没有创建歌单（避免改用户数据，创建流程只走 fixture）；`新建歌单` 页的返回箭头与
 「取消」没有逐个点过（用的是按钮建成后的自动返回）。
+
+## M2-D — 曲库读全，换服务器当场换库
+
+原始输出在 `docs/evidence/m2d-run.txt`，截图 `m2d-after-switch-listen.png`（切到 1200 首的
+fixture 后）、`m2d-settings-not-switched.png`（表单写 4534、已连接仍是 4533）、
+`m2d-songs-after-switch.png`（切到 6 首的 fixture 后歌曲页正好 6 行）、
+`m2d-settings-old-connection.png`（手机里存的连接一直是真实服务）、
+`m2d-settings-test-pressed.png`。
+
+| 项 | 真机结果 | 证据 |
+|---|---|---|
+| 分页读全库（1200 首） | **通过**：logcat `library: 1200 songs, 150 albums, 8 artists`；fixture 收到 3 张满页 + 1 张空页 | m2d-run §2 |
+| 换服务器当场换库（不再要 force-stop） | **通过**：同一 pid 17613，`library: 1200 songs` → `library: 6 songs` | §3 |
+| 歌曲列表不留旧行 | **通过**：切到 6 首的 fixture 后正好 6 行 | `m2d-songs-after-switch.png` |
+| 已连接一行写明地址 | **通过**：`已连接 · 192.168.31.235:4533 · Sonust 0.1.0`，而表单是 4534 | `m2d-settings-not-switched.png` |
+| 测试连接不切库 | **逻辑通过、界面未确认**：fixture 的 ping 计数 1 → 2（按钮确实生效），但「连接正常 · 还未切换」这一行在真机上没画出来 | §5 |
+| 真实服务（206 首、真实切换） | **未验证**：这一轮 `/tmp/sleeve-real-api-key` 已不在，只用了两个 fixture | §5 |
+
+未验证 / 遗留：真实服务两端都未重测；1000 行左右没有滚到底（证明来自日志与 4 次 `search3`）；
+`测试连接` 的结果行在真机上不显示；一个不回答的 ping 会让 App 停在「正在连接 Sonust…」；
+锁屏卡片、通知栏按钮、耳机拔出、音频焦点、scrobble 离线重发、512 MiB 淘汰仍与上一轮相同。

@@ -1,0 +1,122 @@
+M2-D device run: the whole library, and the library the app has now
+====================================================================
+
+Machine: PCW (pfy-pcw), checkout /data/rdev/sonust-sleeve.
+Device:  adb serial 192.168.31.245:41765 (MIX 4, 1080x2400).
+Build:   scripts/android-app.sh --install, BUILD SUCCESSFUL, twice (b28f103, ee4d893).
+
+No real service credential appears in this file or in the screenshots beside it:
+the real API key file of the earlier rounds (`/tmp/sleeve-real-api-key`) is gone this
+round, so the real service could NOT be re-tested (see §5). What was on the phone
+was its saved connection to the real service; the screenshots show only the
+address and a masked key. The fixture's own credentials (`admin` /
+`fixture-api-key`) are test values the repository ships.
+
+0. Fixtures
+-----------
+Fixtures on PCW, bound to the LAN because adb reverse does not carry data on this
+TCP serial (docs/evidence/m2c-run.txt §0). PCW's address: 192.168.31.235.
+
+    SLEEVE_FIXTURE_LOG=1 ./target/release/sleeve-fixture --bind 0.0.0.0:4533 \
+        --albums 150 --tracks 8      -> 1200 songs, 150 albums   (fixture A, /tmp/m2d-fx-a.log)
+    SLEEVE_FIXTURE_LOG=1 ./target/release/sleeve-fixture --bind 0.0.0.0:4534 \
+        --albums 3 --tracks 2        -> 6 songs, 3 albums        (fixture B, /tmp/m2d-fx-b.log)
+
+`adb shell ping -c 2 192.168.31.235` -> 0% packet loss; a raw
+`printf "GET /rest/ping.view?... HTTP/1.0" | nc -w 4 192.168.31.235 4533` from the
+phone came back 200 with the fixture's JSON.
+
+1. The phone's saved connection was the real service, and it hung
+-----------------------------------------------------------------
+Opened the freshly installed build: m2d1.png — 听 shows 封面 / "正在连接 Sonust…"
+with the remembered queue ("The Rip XII · Bon Iver") under it, and it stays there.
+设置 (m2d-settings-old-connection.png) shows the saved connection is
+`https://st.pingfury.top`, user admin, API key masked (28 dots), and no 已连接 line.
+
+That is the state the previous round left: the vault held the real service (the
+playback snapshot beside it is that library's track). This round it was pointed at
+the fixture — the real key file is gone, so the real connection could not be put
+back afterwards. **Not investigated, recorded:** a ping that never answers leaves
+the app on "正在连接 Sonust…" with no timeout and no failure sentence.
+
+2. 1200 songs: every page is read (fixture A)
+---------------------------------------------
+Filled 设置 with `http://192.168.31.235:4533` + `admin` + `fixture-api-key` and
+pressed 保存并连接. Logcat:
+
+    I nsh : sleeve_ui::state: library: 1200 songs, 150 albums, 8 artists
+
+Fixture A's log for that load — four `search3` requests, three pages and the empty
+page that ends the walk (a single ask can carry 500):
+
+    GET /rest/search3.view -> 200, 182720 bytes
+    GET /rest/search3.view -> 200, 157715 bytes
+    GET /rest/search3.view -> 200,  63668 bytes
+    GET /rest/search3.view -> 200,    167 bytes
+
+m2d-after-switch-listen.png: 听 is that library (Winter Harbor / Evening Harbor /
+Amber Harbor … 150 albums).
+
+3. Switching servers changes the library at once — the reported bug
+-------------------------------------------------------------------
+The reported behaviour: after 保存并连接 on another server, 曲库 kept the old
+library (covers changed, words did not) until `am force-stop`.
+
+Cause (found in nsh 0.11.1's own docs): a virtual list recycles its cells and "each
+cell's content is made once … only the bindings that read it run again". 歌曲 and
+专辑 built their rows with the track/album read **once** (`track.title.clone()`),
+so a library replaced in place never reached those cells; only the covers (read
+through a binding) and the count did. Every row of both lists is now a binding
+that reads the library at the cell's current index, keyed by track / album id
+(`b28f103`).
+
+Device, same process, no restart:
+
+    I nsh : sleeve_ui::state: library: 1200 songs, 150 albums, 8 artists   (21:04:30)
+    I nsh : sleeve_ui::state: library: 6 songs, 3 albums, 3 artists        (21:05:36)
+
+pid 17613 for both lines. With the settings form still saying `…:4534` and the test
+untaken, m2d-settings-not-switched.png shows the two facts the page must keep
+apart: `已连接 · 192.168.31.235:4533 · Sonust 0.1.0` (the connection the app is on)
+under a form that names `…:4534` (what was typed). After 保存并连接,
+m2d-songs-after-switch.png is 曲库 → 歌曲 of fixture B: exactly six rows
+(andata I/II/III, disintegration I/II/III, in pinyin order) — no row of the
+1200-song library is left behind.
+
+4. Checks run on this machine (b28f103)
+---------------------------------------
+    cargo fmt --all --check                      clean
+    cargo check --workspace --all-targets        no warnings
+    cargo test --workspace                       197 passed
+      (core 64, fixture 22, sonust 46 + 16 真 HTTP, store 11, ui 38)
+    nsh check                                    ✓ Checked sleeve-ui
+    scripts/android-app.sh (PCW)                 BUILD SUCCESSFUL, installed
+
+New tests this round: `paging` (6 unit tests: pages of a big library, a server
+that ignores offsets, a server that pages smaller than asked, an unbounded one
+stopped at the cap, an empty library) and `against_fixture.rs` (1200 songs over a
+real socket; a page starts at its offset; a server that ignores offsets ends the
+walk after two requests). UI state: switching servers empties the old library and
+queue, a new key for the same server keeps the queue, a late library is dropped,
+a test of an unsaved server reports it has not switched, the address is named
+without its scheme.
+
+5. Not verified this round
+--------------------------
+* **The real service** (`https://st.pingfury.top`): its API key file is gone, so
+  no real-service check was run — not the 206-song library, not the real service
+  switch. Everything above is against two fixture servers.
+* The 1000th row of the 1200-song list was not scrolled to; what is proven is the
+  log line (1200 songs read) and the four `search3` requests.
+* **测试连接 shows no result line** on the phone in this build: m2d-settings-not-
+  switched.png and the second run (fixture A's ping counter went 1 → 2, so the
+  button did fire) both show the row without the sentence beside the pill. The
+  wording change (`连接正常 · 还未切换`) is therefore **not visually verified**;
+  the logic behind it is unit-tested (`a_test_of_an_unsaved_server_says_it_has_not_switched`).
+* Playback, cache and the vault were not re-exercised this round beyond what sets
+  up the above: the app connected from the vault, read the library and drew covers.
+  The vault still encrypts its record (no plaintext server in it) but that was not
+  re-proved this round.
+* Still open from earlier rounds: lock screen card, tapping notification buttons,
+  headphone unplug / audio focus, scrobble outbox offline resend, 512 MiB eviction,
+  and now the ping-with-no-timeout above.
