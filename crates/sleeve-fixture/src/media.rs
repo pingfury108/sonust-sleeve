@@ -10,8 +10,8 @@ pub const RATE: u32 = 22_050;
 
 /// A mono 16-bit WAV of `secs` seconds.
 pub fn wav(secs: u32) -> Vec<u8> {
-    let samples = RATE * secs;
-    let data_len = samples * 2;
+    let pcm = tone(secs);
+    let data_len = (pcm.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);
 
     out.extend_from_slice(b"RIFF");
@@ -27,23 +27,31 @@ pub fn wav(secs: u32) -> Vec<u8> {
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
 
+    for sample in pcm {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+/// The samples `secs` seconds of the tone are: a held fifth, quiet enough to
+/// listen to and distinct enough to hear that the stream is really playing,
+/// with a tick once a second so a moving position is audible as well as
+/// visible.
+fn tone(secs: u32) -> Vec<i16> {
+    let samples = (RATE * secs) as usize;
+    let mut pcm = Vec::with_capacity(samples);
     for i in 0..samples {
         let t = i as f32 / RATE as f32;
-        // A held fifth: quiet enough to listen to, distinct enough to hear
-        // that the stream is really playing.
-        let tone = (t * 220.0 * TAU).sin() * 0.18 + (t * 330.0 * TAU).sin() * 0.10;
-        // A tick once a second, so a moving position is audible as well as
-        // visible.
+        let chord = (t * 220.0 * TAU).sin() * 0.18 + (t * 330.0 * TAU).sin() * 0.10;
         let tick = if t.fract() < 0.02 {
             (t * 1320.0 * TAU).sin() * 0.12
         } else {
             0.0
         };
         let envelope = fade(t, secs);
-        let sample = ((tone + tick) * envelope * 32_000.0) as i16;
-        out.extend_from_slice(&sample.to_le_bytes());
+        pcm.push(((chord + tick) * envelope * 32_000.0) as i16);
     }
-    out
+    pcm
 }
 
 const TAU: f32 = std::f32::consts::TAU;
@@ -55,6 +63,194 @@ fn fade(t: f32, secs: u32) -> f32 {
     let rise = (t / FADE).min(1.0);
     let fall = ((total - t) / FADE).clamp(0.0, 1.0);
     rise * fall
+}
+
+/// The samples a FLAC frame of a fixed blocksize holds: 4096 is one of the
+/// sizes the format's own 4-bit code names.
+const FLAC_BLOCK: usize = 4096;
+
+/// A mono 16-bit FLAC of `secs` seconds — the same tone as [`wav`], in the
+/// format a server answers with when it has no MP3 mirror for a track.
+///
+/// Written out rather than stored, like everything else here. The frames are
+/// `VERBATIM` subframes: a real, valid FLAC stream, uncompressed, which is
+/// enough to make a player decode it and still costs the repository no asset.
+pub fn flac(secs: u32) -> Vec<u8> {
+    let pcm = tone(secs);
+    let total = pcm.len() as u64;
+    let mut out = Vec::with_capacity(42 + pcm.len() * 2);
+
+    out.extend_from_slice(b"fLaC");
+    // One metadata block: STREAMINFO, the last one, 34 bytes.
+    out.extend_from_slice(&[0x80, 0, 0, 34]);
+
+    // Both block sizes are the stream's own: the frames are a fixed size, and
+    // only the last one is shorter, as a fixed-blocksize stream's is.
+    let mut info = Bits::new();
+    info.push(FLAC_BLOCK as u32, 16);
+    info.push(FLAC_BLOCK as u32, 16);
+    info.push(0, 24); // smallest frame, left unknown
+    info.push(0, 24); // largest frame, left unknown
+    info.push(RATE, 20);
+    info.push(0, 3); // one channel
+    info.push(15, 5); // 16 bits a sample
+    // The total number of samples: 36 bits, the highest of them first.
+    info.push(((total >> 32) & 0xF) as u32, 4);
+    info.push((total & 0xFFFF_FFFF) as u32, 32);
+    for _ in 0..4 {
+        info.push(0, 32); // the MD5 of the audio, left unknown
+    }
+    info.align();
+    debug_assert_eq!(info.bytes.len(), 34);
+    out.extend_from_slice(&info.bytes);
+
+    let mut number = 0u64;
+    let mut at = 0usize;
+    while at < pcm.len() {
+        let n = FLAC_BLOCK.min(pcm.len() - at);
+        frame(&mut out, number, &pcm[at..at + n], n == FLAC_BLOCK);
+        number += 1;
+        at += n;
+    }
+    out
+}
+
+/// One FLAC frame of `samples` mono 16-bit samples.
+fn frame(out: &mut Vec<u8>, number: u64, samples: &[i16], full: bool) {
+    let mut head = Bits::new();
+    head.push(0b1111_1111_1111_10, 14); // the sync code
+    head.push(0, 1); // reserved
+    head.push(0, 1); // fixed blocksize, so the number below is a frame number
+    // 1100 is 4096; a short last frame names its own size in 16 bits.
+    head.push(if full { 0b1100 } else { 0b0111 }, 4);
+    head.push(0b0000, 4); // sample rate from the stream info
+    head.push(0b0000, 4); // one channel, independent
+    head.push(0b100, 3); // 16 bits a sample
+    head.push(0, 1); // reserved
+    for byte in coded_number(number) {
+        head.push(u32::from(byte), 8);
+    }
+    if !full {
+        head.push(samples.len() as u32 - 1, 16);
+    }
+    head.align();
+    let mut header = head.bytes;
+    header.push(crc8(&header));
+    out.extend_from_slice(&header);
+
+    // The subframe: verbatim, 16 bits a sample, no wasted bits.
+    let mut body = Bits::new();
+    body.push(0, 1); // zero padding
+    body.push(0b000001, 6); // VERBATIM
+    body.push(0, 1); // no wasted bits
+    for sample in samples {
+        body.push(u32::from(*sample as u16), 16);
+    }
+    body.align();
+    let body = body.bytes;
+    out.extend_from_slice(&body);
+
+    let at = out.len() - header.len() - body.len();
+    let crc = crc16(&out[at..]);
+    out.push((crc >> 8) as u8);
+    out.push((crc & 0xFF) as u8);
+}
+
+/// A byte-aligned, most-significant-bit-first bit writer.
+struct Bits {
+    bytes: Vec<u8>,
+    current: u8,
+    bits: u8,
+}
+
+impl Bits {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            current: 0,
+            bits: 0,
+        }
+    }
+
+    /// Writes the low `count` bits of `value`, the highest of them first.
+    fn push(&mut self, value: u32, count: u32) {
+        for at in (0..count).rev() {
+            let bit = ((value >> at) & 1) as u8;
+            self.current = (self.current << 1) | bit;
+            self.bits += 1;
+            if self.bits == 8 {
+                self.bytes.push(self.current);
+                self.current = 0;
+                self.bits = 0;
+            }
+        }
+    }
+
+    /// Pads with zero bits to the next whole byte.
+    fn align(&mut self) {
+        if self.bits != 0 {
+            self.bytes.push(self.current << (8 - self.bits));
+            self.current = 0;
+            self.bits = 0;
+        }
+    }
+}
+
+/// A frame number as FLAC writes it: UTF-8's own variable-length code, which
+/// goes one byte further than UTF-8 does.
+fn coded_number(value: u64) -> Vec<u8> {
+    if value < 0x80 {
+        return vec![value as u8];
+    }
+    for length in 2..=7usize {
+        let payload = 5 * length + 1;
+        if value < (1u64 << payload) {
+            let mut out = vec![0u8; length];
+            let mut left = value;
+            for at in (1..length).rev() {
+                out[at] = 0x80 | (left & 0x3F) as u8;
+                left >>= 6;
+            }
+            let lead = ((!0u16) << (8 - length)) as u8;
+            out[0] = lead | (left as u8);
+            return out;
+        }
+    }
+    vec![0xFE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]
+}
+
+/// The 8-bit CRC a FLAC frame header ends with (polynomial 0x07, no
+/// reflection, no final exclusive-or).
+fn crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for byte in bytes {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// The 16-bit CRC a FLAC frame ends with (polynomial 0x8005, no reflection,
+/// no initial value, no final exclusive-or).
+fn crc16(bytes: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for byte in bytes {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
 }
 
 /// A `size`×`size` RGBA PNG: the sleeve placeholder, drawn rather than

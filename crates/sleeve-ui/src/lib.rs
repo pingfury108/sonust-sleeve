@@ -20,6 +20,7 @@
 //!   server without blocking the screen.
 
 mod api;
+mod flac;
 mod host;
 mod icons;
 mod media;

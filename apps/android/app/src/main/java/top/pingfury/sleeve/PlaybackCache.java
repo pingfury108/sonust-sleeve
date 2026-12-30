@@ -132,22 +132,43 @@ final class PlaybackCache {
     }
 
     /**
-     * What the player reads a track's audio through: the cached MP3, decoded
-     * in this process to the PCM a WAV carries.
+     * What the player reads a track's audio through: what the cache holds,
+     * decoded in this process to the PCM a WAV carries.
      *
-     * <p>The decoder is here because the phone's own audio codecs are not
-     * usable in an app — see {@link Mp3}. The cache still holds the MP3 the
-     * server sent, under the key {@code sleeve:v1:<scope>:<track>:mp3}; a
-     * stream that is not an MP3 (the fixture's WAV, a server that fell back to
-     * the lossless original) is handed through untouched.
+     * <p>The decoders are here because the phone's own audio codecs are not
+     * usable in an app — see {@link Mp3} and {@link Flac}. The cache still
+     * holds what the server sent, under the key {@code sleeve:v1:<scope>:<track>:mp3}:
+     * an MP3 mirror, or the lossless original when a server has no mirror for
+     * a track. The fixture's WAV is handed through untouched, and a stream
+     * that is none of the three is refused rather than given to a codec.
      */
     DataSource.Factory streamFactory() {
-        return () -> new Mp3PcmDataSource(factory);
+        return () -> new PcmDataSource(factory, this);
     }
 
     /** The cache itself, for the player and for the prefetcher. */
     Cache cache() {
         return cache;
+    }
+
+    /**
+     * Whether the whole of a track is on the phone already.
+     *
+     * <p>The length is what the stream answered with: if that many bytes are
+     * cached, playing the track now reads nothing from the network — which is
+     * what an offline replay is, and what the player says it is doing. The key
+     * is the app's own ({@code sleeve:v1:<scope>:<track>:mp3}), never a URL.
+     */
+    boolean whole(String key, long length) {
+        if (key == null || key.isEmpty() || length <= 0) {
+            return false;
+        }
+        try {
+            return cache.getCachedBytes(key, 0, length) >= length;
+        } catch (Exception e) {
+            Log.w(TAG, "whole: " + e.getClass().getSimpleName());
+            return false;
+        }
     }
 
     /** How many bytes of audio are on disk. */

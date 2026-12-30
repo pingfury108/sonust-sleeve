@@ -15,36 +15,43 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * The stream ExoPlayer plays: the MP3 mirror the cache and the network hold,
- * decoded in this process to the raw PCM a WAV file carries.
+ * The stream ExoPlayer plays: what the cache and the network hold, decoded in
+ * this process to the raw PCM a WAV file carries.
  *
- * <p>Why not let ExoPlayer decode the MP3 itself? Because that means
+ * <p>Why not let ExoPlayer decode the audio itself? Because that means
  * {@code MediaCodec}, and on this app's reference phone creating any
  * in-process software audio codec kills the process (see {@link Mp3}). Raw PCM
  * needs no codec: it is the same path the fixture's WAV takes, and it plays
  * for hours.
  *
  * <p>So this data source sits between ExoPlayer and {@link PlaybackCache}'s
- * cached stream and does two things:
+ * cached stream and does three things:
  *
  * <ul>
  *   <li>It sniffs the stream once per track (the first bytes through the same
  *       cache, so an offline replay reads them off the phone): an MP3 mirror
- *       starts with {@code ID3} or an MPEG frame, a lossless one with
- *       {@code fLaC}, the fixture's audio with {@code RIFF}. Only MP3 is
- *       decoded here — the rest is handed straight through, unchanged, so a
- *       phone whose codecs work keeps playing everything it played before.
+ *       starts with {@code ID3} or an MPEG frame, a lossless stream with
+ *       {@code fLaC}, the fixture's audio with {@code RIFF}.
  *   <li>For an MP3 it hands ExoPlayer a WAV stream: a 44-byte header whose
  *       data length is the track's own duration, then PCM decoded from the
  *       MP3 as it arrives. Seeking opens the cached stream at the MP3 byte
  *       the time asked for, so a seek does not decode the minutes before it.
+ *   <li>For a FLAC — the lossless original a server answers with when it has
+ *       no MP3 mirror for a track — it hands the same WAV stream, decoded by
+ *       {@link Flac}. The decoder reads its bytes through {@link #pcmFeed},
+ *       which is this class reading the cached stream, so the two sit on the
+ *       same thread. A seek here decodes from the top and drops the frames
+ *       before it: a lossless stream has no fixed frame size to jump to.
+ *   <li>A WAV is handed through unchanged (it is raw PCM already). Anything
+ *       else is refused with an {@link IOException} rather than passed to the
+ *       phone's decoders, which is what would kill the process.
  * </ul>
  *
- * <p>The audio itself is cached as the MP3 the server sent, under the key
- * {@code sleeve:v1:<scope>:<track>:mp3} — never the URL, which carries the
- * listener's API key. This class only reads through that cache.
+ * <p>The audio itself is cached under the key {@code sleeve:v1:<scope>:<track>:mp3} —
+ * never the URL, which carries the listener's API key. This class only reads
+ * through that cache.
  */
-final class Mp3PcmDataSource extends BaseDataSource {
+final class PcmDataSource extends BaseDataSource {
     private static final String TAG = "Sleeve";
 
     /** The WAV header this data source makes: 16-bit PCM, any rate, any channels. */
@@ -59,9 +66,15 @@ final class Mp3PcmDataSource extends BaseDataSource {
     /** Seeking further in than this decodes from the top and drops samples instead. */
     private static final double SEEK_FROM_TOP_SECONDS = 3.0;
 
+    /** What a stream is, as its first bytes say. */
+    private static final int OTHER = 0;
+    private static final int WAVE = 1;
+    private static final int MP3 = 2;
+    private static final int FLAC = 3;
+
     /** What the first bytes of a stream say about it. One per track, one probe. */
     private static final class Format {
-        boolean mp3;
+        int kind = OTHER;
         int rate;
         int channels;
         int firstFrame;
@@ -73,11 +86,14 @@ final class Mp3PcmDataSource extends BaseDataSource {
     private static final Map<String, Format> FORMATS = new HashMap<>();
 
     private final DataSource.Factory upstream;
+    /** Where the audio is kept, for saying whether a track is already here. */
+    private final PlaybackCache audio;
 
     // Everything below is per open(): a seek opens again.
     private DataSource source;
     private Uri uri;
     private boolean passthrough;
+    private int kind;
     private long durationMs;
     private int rate;
     private int channels;
@@ -92,9 +108,10 @@ final class Mp3PcmDataSource extends BaseDataSource {
     private long discard;
     private boolean ended;
 
-    Mp3PcmDataSource(DataSource.Factory upstream) {
+    PcmDataSource(DataSource.Factory upstream, PlaybackCache audio) {
         super(false);
         this.upstream = upstream;
+        this.audio = audio;
     }
 
     @Override
@@ -105,24 +122,75 @@ final class Mp3PcmDataSource extends BaseDataSource {
         Uri bare = uri.getFragment() == null ? uri : uri.buildUpon().fragment(null).build();
 
         Format format = formatFor(dataSpec.key, bare);
-        if (!format.mp3) {
-            // Not an MP3 mirror: hand it over as it is. Whatever the phone
-            // could play before this class existed, it still can.
+        kind = format.kind;
+        // What the stream is, and whether it is already on the phone. The key
+        // is the app's own, the format is a name: neither is a credential.
+        Log.i(TAG, "stream " + dataSpec.key + ": " + name(kind)
+                + (audio != null && audio.whole(dataSpec.key, format.totalBytes)
+                        ? ", whole on the phone"
+                        : ", from the network"));
+
+        if (kind == WAVE) {
+            // Raw PCM already: no codec is needed, so it is handed over as it
+            // is — the same stream the phone played before this class existed.
             passthrough = true;
             source = upstream.createDataSource();
             long length = source.open(withUri(dataSpec, bare));
             transferStarted(dataSpec);
             return length;
         }
+        if (kind == OTHER) {
+            // Neither MP3, nor FLAC, nor a WAV: the phone's own decoders are
+            // not usable in this app (see Mp3), so this is refused rather
+            // than handed to one that would take the process down.
+            throw new IOException("unsupported stream: not MP3, FLAC or WAV");
+        }
 
         passthrough = false;
-        rate = format.rate;
-        channels = format.channels;
-        pcmTotal = pcmBytes(format, durationMs);
 
         // Where the stream was opened: a seek asks for a byte of the WAV.
         long position = dataSpec.position;
         long pcmAtByte = Math.max(0, position - HEADER);
+
+        if (kind == FLAC) {
+            rate = 0; // read back from the stream's own header below
+            channels = 0;
+            source = upstream.createDataSource();
+            source.open(new DataSpec.Builder()
+                    .setUri(bare)
+                    .setKey(dataSpec.key)
+                    .build());
+            decoder = Flac.nativeOpen(this, format.totalBytes);
+            if (decoder < 0) {
+                source.close();
+                throw new IOException("the stream is not FLAC this build can read");
+            }
+            rate = Flac.nativeRate(decoder);
+            channels = Flac.nativeChannels(decoder);
+            if (rate <= 0 || channels <= 0) {
+                source.close();
+                throw new IOException("the FLAC stream says no rate or no channels");
+            }
+            long frames = Flac.nativeTotalFrames(decoder);
+            pcmTotal = frames > 0
+                    ? frames * channels * 2
+                    : pcmBytes(format, durationMs);
+            // No frame size to jump to in a lossless stream: decode from the
+            // top and drop the frames before the place asked for.
+            discard = pcmAtByte / (2L * channels);
+            makeHeader();
+            headerLeft = Math.max(0, HEADER - position);
+            pcmAt = 0;
+            pcmLen = 0;
+            ended = false;
+            transferStarted(dataSpec);
+            return pcmTotal == C.LENGTH_UNSET ? C.LENGTH_UNSET : HEADER + pcmTotal;
+        }
+
+        // The MP3 mirror.
+        rate = format.rate;
+        channels = format.channels;
+        pcmTotal = pcmBytes(format, durationMs);
         long targetSample = channels > 0 ? pcmAtByte / (2L * channels) : 0;
         long mp3At = format.firstFrame;
         discard = 0;
@@ -215,7 +283,9 @@ final class Mp3PcmDataSource extends BaseDataSource {
      */
     private boolean decode() throws IOException {
         while (true) {
-            int got = Mp3.nativePull(decoder, samples, samples.length);
+            int got = kind == FLAC
+                    ? Flac.nativePull(decoder, samples, samples.length)
+                    : Mp3.nativePull(decoder, samples, samples.length);
             if (got < 0) {
                 return false;
             }
@@ -236,12 +306,43 @@ final class Mp3PcmDataSource extends BaseDataSource {
                 pcmLen = n * 2;
                 return true;
             }
+            if (kind == FLAC) {
+                // The FLAC decoder reads its bytes through pcmFeed, on this
+                // very thread: nothing more to hand it, and nothing came out.
+                return false;
+            }
             byte[] chunk = new byte[MP3_CHUNK];
             int read = source.read(chunk, 0, chunk.length);
             if (read == C.RESULT_END_OF_INPUT || read <= 0) {
                 return false;
             }
             Mp3.nativePush(decoder, chunk, 0, read);
+        }
+    }
+
+    /**
+     * Hands the FLAC decoder the bytes that arrive from the cache and the
+     * network, as it asks for them (see {@link Flac}).
+     *
+     * <p>Called by the decoder on the thread that is reading this data source,
+     * so it is simply the same read. {@code 0} is the end of the stream; a
+     * failure is the end too, and the track ends rather than the process.
+     *
+     * @return how many bytes were put in `buffer`, or 0 at the end
+     */
+    int pcmFeed(byte[] buffer, int offset, int length) {
+        if (source == null || length <= 0) {
+            return 0;
+        }
+        try {
+            int read = source.read(buffer, offset, length);
+            if (read == C.RESULT_END_OF_INPUT || read <= 0) {
+                return 0;
+            }
+            return read;
+        } catch (IOException e) {
+            Log.w(TAG, "feed: " + e.getClass().getSimpleName());
+            return 0;
         }
     }
 
@@ -254,7 +355,11 @@ final class Mp3PcmDataSource extends BaseDataSource {
     public void close() throws IOException {
         try {
             if (decoder >= 0) {
-                Mp3.nativeClose(decoder);
+                if (kind == FLAC) {
+                    Flac.nativeClose(decoder);
+                } else {
+                    Mp3.nativeClose(decoder);
+                }
                 decoder = -1;
             }
             if (source != null) {
@@ -266,6 +371,16 @@ final class Mp3PcmDataSource extends BaseDataSource {
                 transferEnded();
             }
         }
+    }
+
+    /** A stream's kind, for the line this data source logs. */
+    private static String name(int kind) {
+        return switch (kind) {
+            case MP3 -> "mp3";
+            case FLAC -> "flac";
+            case WAVE -> "wav";
+            default -> "unknown";
+        };
     }
 
     /** The track's duration, as the plan that queued it said: {@code #dm=<ms>}. */
@@ -321,8 +436,9 @@ final class Mp3PcmDataSource extends BaseDataSource {
     }
 
     /**
-     * What the first bytes of a track say: is it an MP3 mirror, and if so at
-     * what rate, in how many channels, and where does its first frame start?
+     * What the first bytes of a track say: is it an MP3 mirror, a lossless
+     * FLAC original or a WAV — and, for an MP3, at what rate, in how many
+     * channels, and where does its first frame start?
      *
      * <p>Read through the cache, so a track that was played once is sniffed
      * again off the phone without a network.
@@ -360,6 +476,14 @@ final class Mp3PcmDataSource extends BaseDataSource {
             if (read < 4) {
                 return format;
             }
+            if (head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C') {
+                format.kind = FLAC;
+                return format;
+            }
+            if (head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F') {
+                format.kind = WAVE;
+                return format;
+            }
             long at = 0;
             if (head[0] == 'I' && head[1] == 'D' && head[2] == '3' && read >= 10) {
                 // An ID3v2 tag: its size is four seven-bit bytes at offset 6.
@@ -377,7 +501,7 @@ final class Mp3PcmDataSource extends BaseDataSource {
             for (int i = 0; i + 4 <= n; i++) {
                 int parsed = frameAt(window, i);
                 if (parsed > 0) {
-                    format.mp3 = true;
+                    format.kind = MP3;
                     format.firstFrame = (int) (at + i);
                     format.rate = probedRate;
                     format.channels = probedChannels;

@@ -17,9 +17,10 @@ package top.pingfury.sleeve;
  * cache, playlist and session.
  *
  * <p>So Sleeve decodes the mirror itself: bytes in, interleaved 16-bit PCM out.
- * Nothing here touches the network or the file system; {@link Mp3PcmDataSource}
+ * Nothing here touches the network or the file system; {@link PcmDataSource}
  * feeds it from the cache and hands ExoPlayer the PCM as a WAV stream, which
- * needs no codec at all.
+ * needs no codec at all. A lossless stream is decoded the same way, by
+ * {@link Flac}.
  *
  * <p>Every call takes the handle {@link #nativeOpen} returned. A handle is only
  * used from the thread that made it (ExoPlayer's loader), and a decoder that

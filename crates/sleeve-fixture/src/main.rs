@@ -47,6 +47,9 @@ fn main() -> ExitCode {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(config.audio_secs);
             }
+            "--lossless-file" => {
+                config.lossless_file = args.next().map(std::path::PathBuf::from);
+            }
             "--help" | "-h" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -99,6 +102,6 @@ fn print_help() {
          --password SECRET      the password for t/s authentication (default fixture-password)\n\
          --albums N         how many albums the library has (default 24)\n\
          --tracks N         how many tracks each album has (default 8)\n\
-         --audio-secs N     how long each track's audio is (default 30)"
+         --audio-secs N     how long each track's audio is (default 30)\\n\\\n         --lossless-file P  a real FLAC file to serve as the lossless fallback\\n\\\n                            (default: the generated tone)"
     );
 }

@@ -48,6 +48,11 @@ pub struct Config {
     pub tracks_per_album: u32,
     /// How long each track's audio actually is, in seconds.
     pub audio_secs: u32,
+    /// A real FLAC file to serve as the lossless fallback, instead of the
+    /// generated tone: a stream whose server has no MP3 mirror for the track
+    /// is the lossless original, and this is how a device check uses one
+    /// encoded somewhere else. Not a repository asset — it is read at start.
+    pub lossless_file: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -59,6 +64,7 @@ impl Default for Config {
             albums: 24,
             tracks_per_album: 8,
             audio_secs: 30,
+            lossless_file: None,
         }
     }
 }
@@ -90,6 +96,9 @@ pub struct FixtureTrack {
     pub track_no: u32,
     /// The server lists it but cannot serve it (`size: 0`, empty suffix).
     pub broken: bool,
+    /// The server has no MP3 mirror for it: `stream?format=mp3` answers with
+    /// the lossless original instead, as a real server may.
+    pub lossless: bool,
 }
 
 impl FixtureTrack {
@@ -168,6 +177,9 @@ impl Fixture {
                     track_no: track + 1,
                     // One broken upload in the third album.
                     broken: album == 2 && track == 1,
+                    // The sixth album has no MP3 mirror: its stream is the
+                    // lossless original, as a server without a mirror answers.
+                    lossless: album == 5,
                 });
             }
         }
@@ -252,13 +264,34 @@ impl Drop for Server {
     }
 }
 
+/// The bytes a fixture server answers a `stream` request with.
+///
+/// Two of them, because a server may answer two ways: a WAV for a track it
+/// serves as the fixture always did, and — for the tracks of the one album
+/// that has no MP3 mirror — a FLAC, the lossless original a server falls back
+/// to. Both carry the same tone.
+#[derive(Debug, Clone)]
+pub struct Audio {
+    pub wav: Vec<u8>,
+    pub flac: Vec<u8>,
+}
+
 /// Starts a fixture server on `bind` (`127.0.0.1:0` picks a free port).
 pub fn start(bind: &str, fixture: Fixture) -> std::io::Result<Server> {
     let listener = TcpListener::bind(bind)?;
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let fixture = Arc::new(fixture);
-    let audio = Arc::new(media::wav(fixture.config.audio_secs));
+    let flac = match &fixture.config.lossless_file {
+        // A real FLAC file, read at start: nothing of the sort is kept in the
+        // repository, and a check that wants one passes the path.
+        Some(path) => std::fs::read(path)?,
+        None => media::flac(fixture.config.audio_secs),
+    };
+    let audio = Arc::new(Audio {
+        wav: media::wav(fixture.config.audio_secs),
+        flac,
+    });
     let flag = Arc::clone(&stop);
 
     let handle = std::thread::spawn(move || {
@@ -333,7 +366,11 @@ impl Response {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, fixture: &Fixture, audio: &[u8]) -> std::io::Result<()> {
+fn serve_connection(
+    mut stream: TcpStream,
+    fixture: &Fixture,
+    audio: &Audio,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -372,7 +409,7 @@ fn serve_connection(mut stream: TcpStream, fixture: &Fixture, audio: &[u8]) -> s
     let response = if method != "GET" && method != "HEAD" {
         Response::failed(0, "the fixture answers GET only")
     } else if let Some(id) = path.strip_prefix("/rest/stream") {
-        stream_response(fixture, &query, audio, id)
+        serve_stream(fixture, &query, audio, id)
     } else {
         rest(&path, &query, fixture)
     };
@@ -426,12 +463,17 @@ fn write_response(
     stream.flush()
 }
 
-/// The `stream` endpoint: the same audio for every track, with the range
-/// support a player needs to seek.
-fn stream_response(
+/// The `stream` endpoint: one audio stream per track, with the range support
+/// a player needs to seek.
+///
+/// The fixture's ordinary tracks are a WAV whatever the client asked for
+/// (there is nothing to transcode). The one album without an MP3 mirror
+/// answers with the lossless original — a FLAC — even when the request says
+/// `format=mp3`, which is how a real server behaves when it has no mirror.
+fn serve_stream(
     fixture: &Fixture,
     query: &HashMap<String, String>,
-    audio: &[u8],
+    audio: &Audio,
     rest: &str,
 ) -> Response {
     if let Some(error) = refuse(fixture, query) {
@@ -448,18 +490,24 @@ fn stream_response(
     }
     let _ = rest;
 
+    let (body, content_type) = if track.lossless {
+        (audio.flac.as_slice(), "audio/flac")
+    } else {
+        (audio.wav.as_slice(), "audio/wav")
+    };
+
     let mut response = Response {
         status: 200,
-        content_type: "audio/wav".to_owned(),
+        content_type: content_type.to_owned(),
         headers: vec![("Accept-Ranges".to_owned(), "bytes".to_owned())],
-        body: audio.to_vec(),
+        body: body.to_vec(),
     };
 
     // Range: bytes=start-end, bytes=start-, bytes=-suffix
     let range = query.get("__range").map(String::as_str);
     if let Some(range) = range.and_then(|r| r.strip_prefix("bytes=")) {
         let (from, to) = range.split_once('-').unwrap_or((range, ""));
-        let total = audio.len() as u64;
+        let total = body.len() as u64;
         let parsed = match (from.trim(), to.trim()) {
             ("", suffix) => suffix
                 .parse::<u64>()
@@ -478,7 +526,7 @@ fn stream_response(
                     "Content-Range".to_owned(),
                     format!("bytes {start}-{end}/{total}"),
                 ));
-                response.body = audio[start as usize..=end as usize].to_vec();
+                response.body = body[start as usize..=end as usize].to_vec();
             }
             _ => {
                 return Response {
@@ -1084,8 +1132,16 @@ fn song_json(track: &FixtureTrack, fixture: &Fixture) -> Value {
         "duration": fixture.config.audio_secs,
         "type": "music",
         "mediaType": "music",
-        "suffix": if track.broken { "" } else { "wav" },
-        "contentType": if track.broken { "" } else { "audio/wav" },
+        "suffix": match (track.broken, track.lossless) {
+            (true, _) => "",
+            (false, true) => "flac",
+            (false, false) => "wav",
+        },
+        "contentType": match (track.broken, track.lossless) {
+            (true, _) => "",
+            (false, true) => "audio/flac",
+            (false, false) => "audio/wav",
+        },
         "size": if track.broken { 0 } else { 1_000_000 },
         "created": "2024-01-01T00:00:00Z",
     });
@@ -1437,13 +1493,21 @@ mod tests {
         assert_eq!(broken["suffix"], "");
     }
 
+    /// The two streams a fixture server answers with, both of `secs` seconds.
+    fn audio(secs: u32) -> Audio {
+        Audio {
+            wav: media::wav(secs),
+            flac: media::flac(secs),
+        }
+    }
+
     #[test]
     fn a_range_request_gets_a_206_with_the_bytes_asked_for() {
         let fixture = Fixture::new(Config::default());
-        let audio = media::wav(2);
+        let audio = audio(2);
         let mut query = signed(&fixture, &[("id", "tr-1")]);
         query.insert("__range".to_owned(), "bytes=0-99".to_owned());
-        let response = stream_response(&fixture, &query, &audio, "");
+        let response = serve_stream(&fixture, &query, &audio, "");
         assert_eq!(response.status, 206);
         assert_eq!(response.body.len(), 100);
         let range = response
@@ -1452,7 +1516,7 @@ mod tests {
             .find(|(key, _)| key == "Content-Range")
             .map(|(_, value)| value.clone())
             .unwrap();
-        assert_eq!(range, format!("bytes 0-99/{}", audio.len()));
+        assert_eq!(range, format!("bytes 0-99/{}", audio.wav.len()));
     }
 
     #[test]
@@ -1461,10 +1525,10 @@ mod tests {
         // no mirror: it answers with what it has and says what it is, and the
         // client takes the response as it comes rather than trusting the ask.
         let fixture = Fixture::new(Config::default());
-        let audio = media::wav(1);
+        let audio = audio(1);
         let mut query = signed(&fixture, &[("id", "tr-1"), ("format", "mp3")]);
         query.insert("__range".to_owned(), "bytes=0-43".to_owned());
-        let response = stream_response(&fixture, &query, &audio, "");
+        let response = serve_stream(&fixture, &query, &audio, "");
         assert_eq!(response.status, 206);
         assert_eq!(response.content_type, "audio/wav");
         assert_eq!(&response.body[..4], b"RIFF");
@@ -1503,8 +1567,8 @@ mod tests {
     fn a_broken_track_is_not_served_and_a_missing_one_neither() {
         let fixture = Fixture::new(Config::default());
         let broken = fixture.tracks.iter().find(|t| t.broken).unwrap().clone();
-        let audio = media::wav(1);
-        let response = stream_response(
+        let audio = audio(1);
+        let response = serve_stream(
             &fixture,
             &signed(&fixture, &[("id", &broken.sonust_id())]),
             &audio,
@@ -1512,13 +1576,42 @@ mod tests {
         );
         assert_eq!(body_of(&response)["subsonic-response"]["error"]["code"], 70);
 
-        let missing = stream_response(
+        let missing = serve_stream(
             &fixture,
             &signed(&fixture, &[("id", "tr-99999")]),
             &audio,
             "",
         );
         assert_eq!(body_of(&missing)["subsonic-response"]["error"]["code"], 70);
+    }
+
+    #[test]
+    fn a_track_without_an_mp3_mirror_answers_with_the_lossless_original() {
+        // A server that has no mirror for a track answers the request for one
+        // with the file it has: FLAC. Sleeve has to play that too.
+        let fixture = Fixture::new(Config::default());
+        let lossless = fixture
+            .tracks
+            .iter()
+            .find(|t| t.lossless)
+            .expect("one album has no mirror")
+            .clone();
+        let audio = audio(1);
+        let mut query = signed(
+            &fixture,
+            &[("id", &lossless.sonust_id()), ("format", "mp3")],
+        );
+        query.insert("__range".to_owned(), "bytes=0-41".to_owned());
+        let response = serve_stream(&fixture, &query, &audio, "");
+        assert_eq!(response.status, 206);
+        assert_eq!(response.content_type, "audio/flac");
+        assert_eq!(&response.body[..4], b"fLaC");
+
+        // And a track of another album is still the WAV the fixture serves.
+        let mut query = signed(&fixture, &[("id", "tr-1"), ("format", "mp3")]);
+        query.insert("__range".to_owned(), "bytes=0-3".to_owned());
+        let response = serve_stream(&fixture, &query, &audio, "");
+        assert_eq!(response.content_type, "audio/wav");
     }
 
     #[test]
