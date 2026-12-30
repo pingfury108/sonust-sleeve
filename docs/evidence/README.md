@@ -31,7 +31,7 @@
 | `m0b-host-after-background.png` | M0B：后台用媒体键换过曲目后回到 App，专辑页停在宿主所在的 `Sunson IX` |
 | `m2a-device-run.txt` | M2-A 真机：旧明文 `connection.json`、vault 密文、`grep` 计数、`force-stop` 前后、歌词 seek 的 position |
 | `m2a2-hit-test-run.txt` | M2-A 第二轮真机：歌单页打开与「播放」、专辑页「播放」药丸的正中与上边缘点按、退出应用后后台播放继续；末尾列出 PCW 失联后没做成的项 |
-| `m2c-icon-appinfo.png` | 真机系统应用信息页：Sleeve 自适应 launcher 图标已从 APK 资源正常加载（深色底、纸白封套、琥珀唱片） |
+| `m2c-icon-appinfo.png` | 真机系统应用信息页：Sleeve 自适应 launcher 图标已从 APK 资源正常加载（纸白底 + 黑胶唱片、两圈沟槽、琥珀标签） |
 | `m0b-host-notification.png` | M0B：下拉通知栏里的媒体卡片（封面、曲名、艺人、上一首 / 暂停、进度条 `00:06 / 00:40`） |
 
 | `m2a-settings-from-vault.png` | M2-A：重启后设置页从 Keystore vault 读回的连接（API Key 打码）与「已连接 · Sonust 0.1.0」 |

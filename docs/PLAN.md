@@ -317,4 +317,4 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 | 两个 APK 同名 | 两条路径都用 `top.pingfury.sleeve`，互相覆盖安装（数据保留：同一个 debug 签名） | 开发时注意当前装的是哪一个（宿主有 `PlaybackService`，`nsh package` 的没有）；M2 决定是否改包名或只留一条 |
 | nsh 版本漂移 | CLI 与 crates 都固定在 0.11.1 | 升级时同时改 `Cargo.toml`、`nsh.json`、`scripts/nsh-runtime.sh`、本文 §4 与 §3 |
 | 中文字体与排版 | Android 系统字体与设计稿的 SF Pro / PingFang 不同 | 主题不写死字体，跟随系统；M3 再调字重与行高 |
-| 应用图标 | **已完成**：Android 宿主接入自适应图标（深色底、纸白封套、琥珀唱片，矢量 `ic_launcher_foreground.xml`），真机系统应用信息页已确认显示（`docs/evidence/m2c-icon-appinfo.png`）；纯 `nsh package` 路径未带图标 | 启动图仍待 M3；若需纯 nsh 路径图标另处理 |
+| 应用图标 | **已完成**：Android 宿主接入自适应图标（纸白底 + 黑胶唱片，两圈纸白沟槽 + 琥珀标签，矢量 `ic_launcher_foreground.xml`），真机系统应用信息页已确认显示（`docs/evidence/m2c-icon-appinfo.png`）；纯 `nsh package` 路径未带图标 | 启动图仍待 M3；若需纯 nsh 路径图标另处理 |
