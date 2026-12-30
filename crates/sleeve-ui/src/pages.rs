@@ -1918,7 +1918,7 @@ pub fn settings(state: AppState) -> impl IntoElement {
                                                 if state.connection().is_connected()
                                                     && state.test_would_switch()
                                                 {
-                                                    ("连接正常 · 还没切换，按「保存并连接」", false)
+                                                    ("连接正常 · 还未切换", false)
                                                 } else {
                                                     ("连接正常", false)
                                                 }
