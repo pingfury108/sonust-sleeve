@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Sleeve launcher icon foreground, vector form of designs/sleeve-logo/sleeve-logo.svg.
-  108dp adaptive layer, viewport 1024. The mark is translated to the optical centre,
-  scaled to 0.74 so the sleeve's corners stay inside the circular 72dp safe zone.
-  No gradients, no shadows: #F2F2F0 sleeve and #F0A63C record only.
+  Sleeve adaptive-icon foreground, derived from
+  designs/sleeve-logo/sleeve-logo-foreground.svg (1024 viewport, safe-zone scaled).
+  Paper sleeve is the #F2F2F0 background; this layer carries the black record,
+  two paper grooves, the amber label and the spindle hole. No gradients/shadows.
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
@@ -13,19 +13,13 @@
     <group
         android:translateX="512"
         android:translateY="512">
-        <group
-            android:scaleX="0.74"
-            android:scaleY="0.74">
-            <group
-                android:translateX="-526"
-                android:translateY="-512">
-                <path
-                    android:fillColor="#F2F2F0"
-                    android:pathData="M170,236 H722 V788 H170 Z" />
-                <path
-                    android:fillColor="#F0A63C"
-                    android:pathData="M762,304.154 A240,240 0 0 1 762,719.846 Z" />
-            </group>
-        </group>
+        <path
+            android:fillColor="#0E0F11"
+            android:fillType="evenOdd"
+            android:pathData="M-312.88,0 a312.88,312.88 0 1,0 625.76,0 a312.88,312.88 0 1,0 -625.76,0 Z M-258.26,0 a258.26,258.26 0 1,0 516.52,0 a258.26,258.26 0 1,0 -516.52,0 Z M-235.91,0 a235.91,235.91 0 1,0 471.82,0 a235.91,235.91 0 1,0 -471.82,0 Z M-181.27,0 a181.27,181.27 0 1,0 362.54,0 a181.27,181.27 0 1,0 -362.54,0 Z M-158.92,0 a158.92,158.92 0 1,0 317.84,0 a158.92,158.92 0 1,0 -317.84,0 Z" />
+        <path
+            android:fillColor="#F0A63C"
+            android:fillType="evenOdd"
+            android:pathData="M-104.29,0 a104.29,104.29 0 1,0 208.58,0 a104.29,104.29 0 1,0 -208.58,0 Z M-26.82,0 a26.82,26.82 0 1,0 53.64,0 a26.82,26.82 0 1,0 -53.64,0 Z" />
     </group>
 </vector>
