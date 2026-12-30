@@ -362,8 +362,8 @@ nsh package --target android --abi arm64-v8a --run   # 纯 nsh 路径（开发�
 把设置切到真实服务并按 `保存并连接`：**连接成功**（`已连接 · st.pingfury.top · Sonust 0.1.0`，
 凭据进 vault，没 force-stop），但 **曲库没读下来** —— 听页「无法连接服务器」，无 `library:` 行，
 重试同样失败。构建机上用同一把 key `curl search3` 是 200 / 3.76 s / 206 首歌 151 专辑 84 艺人，
-所以服务器正常，问题在 App 侧路径，**根因未查明，真实服务 206 首在真机上仍未验证**（候选：
-App 的 TLS 请求 + 分页走势、119 KB / 3.8 s 响应上的超时）。环境上也记一笔：这一轮 MIUI 桌面
+所以服务器正常，问题在 App 侧路径 —— ~~根因未查明~~ **第三轮查明并已读下来**，见下。
+环境上也记一笔：这一轮 MIUI 桌面
 （`com.miui.home`）在同一条 MediaCodec 崩溃（同一故障地址）上反复重启，会把前台抢走，真机自动化
 每一步都要核对前台 Activity。
 
@@ -392,3 +392,18 @@ App 的 TLS 请求 + 分页走势、119 KB / 3.8 s 响应上的超时）。环�
 - **未验证**：真实服务这轮没有 key（`/tmp/sleeve-real-api-key` 已不在），所以真实服务 206 首与真实
   服务切换都没重测；`测试连接` 结果显示这一行在真机上没画出来（ping 确实发了），措辞改动未经目视
   确认；一个不回答的 ping 会让 App 停在「正在连接 Sonust…」（本轮发现，未修）。
+
+**第三轮（真实服务的库在真机上读下来了，根因是链路慢）** —— `docs/evidence/m2f-run.txt`、
+`m2f-real-songs-pinyin.png`。App 从 vault 的 `https://st.pingfury.top` 连上后，`search3` 第一页
+**200 / 119622 字节 / 63.459 秒**，后面几张 1–12 秒；`library: 206 songs, 151 albums, 84 artists`
+落地（同一 pid、无 force-stop）。手机自己用 curl 量同一把 key、同一查询：ping 的 TLS 握手
+2.6–13.6 秒、`search3` 119622 字节 5.4–47.4 秒；同一时刻构建机是 2.96 秒；两端到服务器 RTT
+都是 ~210–250 ms —— 服务器没坏、响应没被截断，是**长距离链路慢且抖**。nsh 平台栈的
+`HttpURLConnection` 读超时是 60 秒（`Net.class` 的 `setReadTimeout(60000)`），一次大页超过它就
+报「没有回答」——这就是上一轮「ping 成功、曲库失败、无 `library:` 行」的原因。改三件事：
+(1) 库分两段读：`search3` 先上屏，`getAlbumList2 ×2` / `getPlaylists` / `getStarred2` 随后补
+（`Api::library_core` + `Api::beside_library`，都是可选，读不到就空着；服务端不给专辑时用
+`newest` 兜底）；(2) 读不到再问一次：`LIBRARY_TRIES`/`PING_TRIES` 各 2 次，且只有
+`Unreachable`/`Http` 这类能自己好的失败才重试（`worth_another_try`）；(3) 读的过程中说出来：
+`reading_library` 状态，听页 hero 与歌曲页空态写「正在读取曲库…」。**仍未验证**：滚到 206 首
+末尾；第三轮新构建的重试与空态本身（单测 + 日志，真机只验了库读下来与首屏）。

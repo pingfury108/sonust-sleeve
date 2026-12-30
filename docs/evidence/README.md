@@ -514,3 +514,55 @@ fixture 后）、`m2d-settings-not-switched.png`（表单写 4534、已连接仍
 未验证 / 未解决：真实服务的 206 首在设备上（根因未查明）；滚到 206 首列表末尾；这一轮没重跑播放 /
 缓存 / FLAC。环境备注：`com.miui.home` 这一轮在同一个 MediaCodec 崩溃上循环重启（同一故障地址
 `0x7f34642eb0`），会抢前台。
+
+## M2-F：真实服务的曲库在真机上读下来了 —— 根因是链路慢，不是读取失败
+
+原始输出在 `m2f-run.txt`，截图 `m2f-real-songs-pinyin.png`。真机 `192.168.31.245:41765`，
+App 由 vault 里的 `https://st.pingfury.top` 连上（没有 force-stop，从启动就在同一进程里读）。
+
+**根因（上一轮「曲库没读下来」）**：服务器没坏，响应也没被截断 —— App 在 logcat 里把每一步都打了：
+
+    I/nsh: sleeve_ui::api: net: search3 200 in 63459 ms, 119622 bytes
+    I/nsh: sleeve_ui::api: library: search3 page 1 (offsets 0/0/0) -> 206 songs, 151 albums, 84 artists
+    I/nsh: sleeve_ui::api: net: search3 200 in 12215 ms, 167 bytes
+    I/nsh: sleeve_ui::api: net: getAlbumList2 200 in 1017 ms, 2899 bytes / 1987 ms, 2015 bytes
+    I/nsh: sleeve_ui::api: net: getPlaylists 200 in 1624 ms / getStarred2 200 in 1905 ms
+    I/nsh: sleeve_ui::state: library: 206 songs, 151 albums, 84 artists
+
+第一张 `search3` 用了 **63.459 秒**，后面几张 1–12 秒。nsh 的平台网络栈是 Java 的
+`HttpURLConnection`，`readTimeout` 60 秒（`Net.class` 里 `setReadTimeout(60000)`）—— 一次大页
+超过 60 秒就以「没有回答」失败，这正是上一轮看到的「ping 成功、曲库失败、没有 `library:` 行」。
+
+链路本身确实慢且抖，手机自己用 curl 量同一把 key、同一个查询（`probe.out`，秒）：
+
+    stage:        dns    connect  tls      ttfb     total    bytes   code
+    ping 1:       0.244  0.534    13.611   14.248   14.249   116     200
+    ping 3:       0.029  0.335    2.604    3.212    3.213    116     200
+    search3 1:    0.005  0.295    8.158    9.748    47.451   119622  200
+    search3 2:    0.005  0.205    1.580    3.567    5.357    119622  200
+
+同一时刻构建机上同一查询是 2.96 秒 / 119622 字节。两端 ICMP 到服务器都是 ~210–250 ms（手机 0%
+丢包、构建机 33%），说明是**长距离链路**：TLS 握手 1.5–13.6 秒、119 KB 下载 2–47 秒都可能。
+
+**这一轮改的三件事**（`78b0f9a`）：
+
+1. **把库拆成两段读**：先 `search3`（歌、专辑、艺人）就上屏，然后再读 `getAlbumList2 ×2`、
+   `getPlaylists`、`getStarred2` 往同一份库里补 —— 这四样都是可选的，读不到就空着，不会把整个库
+   判成失败。服务端送不出专辑时仍用 `newest` 兜底。
+2. **读不到就问第二次**：`LIBRARY_TRIES = 2`、`PING_TRIES = 2`，且只有「能自己好」的失败才再问
+   （`Unreachable`/`Http`，见 `worth_another_try`），凭据被拒或协议坏掉不重试。上一版第一次 63 秒
+   撞上 60 秒读超时就是失败，同样的服务器下一次（12 秒）是好的。
+3. **读的过程中说出来**：`reading_library` 状态，听页 hero 写「正在读取曲库…」、歌曲页空态写
+   「正在读取曲库…」而不是「曲库里还没有歌曲」—— 前者是真的，后者在慢链路上是谎话。
+
+| 这一轮真机结果 | 结果 | 证据 |
+|---|---|---|
+| 真实服务曲库 | **通过**：`library: 206 songs, 151 albums, 84 artists`，同一 pid、无 force-stop | `m2f-run.txt` §1 |
+| 曲库 → 歌曲 首屏 | **通过**：爱不会绝迹 / 爱要坦荡荡 / 爱，很简单 / Always Online ×3 / 把回忆拼好给你 / 背对背拥抱 / Bleed It Out — 中文按拼音混排，真实封面在加载 | `m2f-real-songs-pinyin.png` |
+| 分页 | **通过**：`search3` page 1 (206/151/84) → page 2 (0/0/0)，两次请求都在 logcat | `m2f-run.txt` §1 |
+| 链路量化 | **通过**：手机 curl 逐阶段计时 + 构建机对照（见上表） | `m2f-run.txt` §2 |
+
+**未验证 / 仍未做**：读完 206 首列表的末尾（只看了首屏）；这一轮的重试与新空态是**新构建**，真机
+只验证了库能读下来和首屏（重试/空态本身在单测与日志里）；`am kill`、锁屏卡片、通知栏按钮直点、
+耳机拔出 / 音频焦点、scrobble 离线重发、512 MiB 淘汰、ping 无超时（现在有两次尝试但仍无总超时）。
+`docs/PLAN.md` 的 M2-D 段落已按上述真实结论改写。
