@@ -110,7 +110,7 @@ fixture 的明文 HTTP + WAV 上放了二十分钟没事，差别是 HTTPS 与 M
 - **连接、浏览、点歌、出声**：设置页配服务器 →「测试连接」→「保存并连接」→ 曲库 / 搜索 /
   专辑 → 点歌，流式播放（明文 `http://` 与 `https://` 都支持）。
 
-还没做的（见 [docs/PLAN.md](docs/PLAN.md)）：歌词、收藏、下载与离线、歌单、应用图标与启动图；
+还没做的（见 [docs/PLAN.md](docs/PLAN.md)）：歌词、收藏、下载与离线、歌单、启动图（应用图标已接入，见 `docs/evidence/m2c-icon-appinfo.png`）；
 凭据仍在 app 私有目录（0600）而不是 Android Keystore。M0B 这一节里**没有**验证的项目
 （锁屏 keyguard 截图、通知栏按钮点按、耳机拔出、来电打断、蓝牙媒体键、杀进程后重开恢复）
 逐条写在 `docs/evidence/README.md` 里。
