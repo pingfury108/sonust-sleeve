@@ -47,10 +47,19 @@ M2-A（Keystore 凭据、跨进程恢复队列与进度、收藏、真实歌单�
 位置恢复、歌词高亮与点击行 seek、scrobble、收藏与 `unstar`、曲库「歌单」列表与歌单页（打开 /
 播放 / 把正在播放加入 / 移出曲目 / 新建歌单）、队列页的删除与清空、列表在改动后就地重画。
 仍缺的：`am kill`、通知栏按钮直接点按、锁屏卡片、耳机拔出与音频焦点、scrobble 待发队列的
-离线重发（只有单元测试），以及 `新建歌单` 旁边的 ＋ 药丸在真机上点不动（输入框 + 键盘回车可以
-建）。逐项通过 / 未验证见 [docs/evidence/README.md](docs/evidence/README.md)（原始输出在
-`docs/evidence/m2a-device-run.txt`、`docs/evidence/m2a2-hit-test-run.txt` 与
-`docs/evidence/m2a3-device-run.txt`）。
+离线重发（只有单元测试）。
+
+曲库「歌曲」按拼音读（`crates/sleeve-core/src/sort.rs`，`pinyin` 0.11）：服务器把 206 首歌按自己的
+顺序给出来，拉丁字母全在前、中文从第 40 行才开始，读起来像是「中文歌没进来」；Sleeve 不改服务器
+的数据，只把「歌曲」这一页按读法排（爱 ai → Always al… → 把 ba → 背 bei），专辑与歌单页保持
+服务器的顺序，队列就是这个顺序。真机上真实曲库的首屏见 `docs/evidence/m2c-songs-pinyin-real.png`。
+
+`新建歌单` 重新做了：曲库「歌单」页顶是一整行「＋ 新建歌单」，点开是一个独立页面（字段 + 全宽
+「创建歌单」按钮 + 取消），空名字只在按钮下说一句「先给歌单起个名字」、不发请求。旧的「输入框
+旁边那个 ＋ 药丸」点不动的问题因此不存在了；键盘回车仍可提交，作为第二条路。真机证据在
+`docs/evidence/m2c-run.txt`。逐项通过 / 未验证见 [docs/evidence/README.md](docs/evidence/README.md)
+（原始输出在 `docs/evidence/m2a-device-run.txt`、`docs/evidence/m2a2-hit-test-run.txt`、
+`docs/evidence/m2a3-device-run.txt` 与 `docs/evidence/m2c-run.txt`）。
 
 nsh 仍固定在 **0.11.1**：这一版在 Android 上会把「带 padding 的容器里的直接子按钮」的命中区偏开
 一个 padding 的距离，但升级解决不了它（crates.io 上没有更新的版本，nightly 的 Android 运行时

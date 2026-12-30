@@ -1,0 +1,95 @@
+M2-C device run: songs read by pinyin, and 新建歌单 redesigned
+=============================================================
+
+Machine: PCW (pfy-pcw), checkout /data/rdev/sonust-sleeve at 25889e8.
+Device:  adb serial 192.168.31.245:41765 (MIX 4, 1080x2400).
+Build:   scripts/android-app.sh -> BUILD SUCCESSFUL ->
+         apps/android/app/build/outputs/apk/debug/app-debug.apk, installed with
+         `adb install -r`, POST_NOTIFICATIONS granted.
+
+Nothing in this file (or in any screenshot beside it) contains the real service's API key:
+it was read from a file into a shell variable on PCW and handed to
+`adb shell input text` by a script, never printed. The fixture's own credentials
+(admin / fixture-api-key) are test values the repository ships.
+
+0. adb reverse did not work this round
+--------------------------------------
+With the device connected over TCP (`192.168.31.245:41765`, paired again after the
+PCW restart), `adb reverse tcp:4533 tcp:4533` was accepted and listed
+
+      host-24 tcp:4533 tcp:4533
+
+but the app on `http://127.0.0.1:4533` got nothing through it (fixture log: no
+requests at all; 设置 → 测试连接: "无法连接服务器"). The fixture was therefore
+bound to the LAN instead:
+
+      ./target/release/sleeve-fixture --bind 0.0.0.0:4533       (PCW's address: 192.168.31.235)
+      adb shell ping -c 2 192.168.31.235    -> 0% packet loss, 2.4 ms
+      app 服务器地址 http://192.168.31.235:4533, 测试连接 -> "✓ 连接正常"
+      fixture log: GET /rest/ping.view -> 200, 116 bytes
+
+1. 新建歌单: the old ＋ pill is gone, the new page is pressed for real
+---------------------------------------------------------------------
+Fixture: ./target/release/sleeve-fixture --bind 0.0.0.0:4533, SLEEVE_FIXTURE_LOG=1.
+App 曲库 → 歌单 shows the two seed playlists and, above them, one full-width row
+"＋ 新建歌单" (m2c-playlists-entry.png).
+
+Tapping that row (device 540,648):
+
+      logcat -s nsh:  sleeve_ui::pages: new playlist: the entry row was pressed
+
+opens the 新建歌单 screen (m2c-new-playlist-page.png): a 歌单名称 field, a full-width
+amber "创建歌单" button, and "取消".
+
+(a) pressed with an empty name — device 540,617:
+
+      logcat: sleeve_ui::pages: new playlist: the create button was pressed (name length 0)
+      fixture log: no request
+      screen: "先给歌单起个名字" under the button (m2c-new-playlist-unnamed.png)
+
+(b) tap the field (device 540,430), `adb shell input text m2test4`, then press
+    创建歌单 again — device 540,617:
+
+      logcat: sleeve_ui::pages: new playlist: the create button was pressed (name length 7)
+      logcat: sleeve_ui::state: new playlist: the server made it (1 with it)
+      fixture log: GET /rest/createPlaylist.view -> 200, 116 bytes
+                   GET /rest/getPlaylists.view  -> 200, 534 bytes
+      screen: back on the playlist list, `m2test4 · 1 首` at the end (m2c-playlist-created.png)
+
+No keyboard submit was used for (b): the button itself took the tap.
+
+2. 歌曲 read by pinyin, on the real service
+--------------------------------------------
+Setting: 设置 → 服务器地址 https://st.pingfury.top, 用户名 admin, API Key (masked,
+32 characters, typed from the file by script), 保存并连接 → 已连接 · Sonust 0.1.0.
+After a `am force-stop` + `am start` (so the library is read fresh), 曲库 → 歌曲:
+
+      m2c-songs-pinyin-real.png, from the top of the list:
+        爱不会绝迹      林俊杰 · JJ林俊杰_100天     0:30
+        爱要坦荡荡      丁丁 · 爱要坦荡荡           2:15
+        爱，很简单      陶喆 · David Tao 同名专辑   4:29
+        Always Online   林俊杰 · JJ陆                3:45   (x3)
+        把回忆拼好给你  王贰浪 · 把回忆拼好给你     6:21
+        背对背拥抱      林俊杰 · 他是…JJ林俊杰      0:30
+
+      Reading order: aibuhuijueji / aiyaotandangdang / aihenjiandan / alwaysonline /
+      bahuiyipinhaogenni / beiduibeiyongbao — Chinese and Latin interleaved by the
+      reading, where the server's own order put every Latin title first (the Chinese
+      titles started at row 40 in the 206-track library).
+
+3. What went wrong in the same session (recorded, not fixed)
+------------------------------------------------------------
+* On the *first* 保存并连接 after typing the real server, 设置 showed
+  "✓ 连接正常" and "已连接 · Sonust 0.1.0", but 曲库 still listed the fixture's
+  library (with real cover art, because the covers were now asked of the real
+  server) — the library was only replaced after `am force-stop` + `am start`.
+  Not investigated this round; recorded as open.
+* `adb reverse` as described in §0.
+
+4. Checks run on this machine (25889e8)
+---------------------------------------
+      cargo fmt --all --check                       clean
+      cargo check --workspace --all-targets         no warnings
+      cargo test --workspace                        182 passed
+      nsh check                                     ✓ Checked sleeve-ui
+      scripts/android-app.sh (PCW)                  BUILD SUCCESSFUL, installed

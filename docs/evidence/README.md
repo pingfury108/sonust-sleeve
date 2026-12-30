@@ -49,6 +49,12 @@
 | `m2b-cache-settings.png` | M2-B：设置页的「已缓存 4.4 MB」与「清除缓存」（主界面没有这些） |
 | `m2b-real-settings-tested.png` | M2-B：真实服务 `https://st.pingfury.top` + `admin` + 打码的 API Key，测试连接「✓ 连接正常」 |
 | `m2b-real-library.png` | M2-B：从真实服务加载的曲库（Always Online 林俊杰 3:45、Linkin Park 等，封面也是真的） |
+| `m2c-run.txt` | M2-C 真机：adb reverse 不通、fixture 绑局域网、`新建歌单` 整条链路（空名字 / 建成功）、真实服务「歌曲」按拼音排的原始输出 |
+| `m2c-playlists-entry.png` | M2-C：曲库「歌单」页顶的整行「＋ 新建歌单」与两个种子歌单 |
+| `m2c-new-playlist-page.png` | M2-C：`新建歌单` 页（歌单名称 + 全宽「创建歌单」+ 取消） |
+| `m2c-new-playlist-unnamed.png` | M2-C：空名字按「创建歌单」→「先给歌单起个名字」，fixture 没有收到请求 |
+| `m2c-playlist-created.png` | M2-C：`createPlaylist` 之后歌单列表立刻出现 `m2test4 · 1 首` |
+| `m2c-songs-pinyin-real.png` | M2-C：真实服务的曲库「歌曲」首屏（爱不会绝迹 / 爱要坦荡荡 / 爱，很简单 / Always Online / 把回忆拼好给你 / 背对背拥抱） |
 | `m2b2-real-playback.txt` | M2-B 第二轮：崩溃根因（同一地址、`/proc/pid/maps` 解析、8 KB 测试 App 复现、`MediaPlayer` 对照）、应用内 MP3 解码的实现与真机播放 / 缓存 / 回归输出 |
 | `m2b2-real-playing.png` | M2-B 第二轮：真实曲目在真机上正在播放（「正在播放 / Always Online / 林俊杰 · JJ陆 / 0:31 / 3:45」） |
 | `m2b2-after-restart.png` | M2-B 第二轮：`am force-stop` 后重开，从 Keystore 里连回真实服务并恢复队列 |
@@ -447,3 +453,25 @@ WAV 流交给 ExoPlayer（WAV 不需要任何 codec）。不是 MP3 的流原样
 - 锁屏卡片、通知栏按钮直接点按、耳机拔出（Audio Becoming Noisy）、音频焦点丢失 ——
   这一轮没有做，仍未验证。
 - scrobble 待发队列的离线重发 —— 仍只有单元测试。
+
+## M2-C：歌曲按拼音读，`新建歌单` 重做成可点的（真机）
+
+原始输出见 [`m2c-run.txt`](m2c-run.txt)，截图 `m2c-*.png`（APK 是 25889e8 那一版）。
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| **「歌曲」拼音混排（真实服务）** | 通过：`曲库 → 歌曲` 首屏 爱不会绝迹 / 爱要坦荡荡 / 爱，很简单 / Always Online ×3 / 把回忆拼好给你 / 背对背拥抱 —— 读法顺序 ai → always → ba → bei，服务器自己的顺序是把 166 首中文全排在拉丁字母之后（第 40 行才开始） | `m2c-songs-pinyin-real.png`、`m2c-run.txt` §2 |
+| **`新建歌单` 入口** | 通过：曲库「歌单」页顶一整行「＋ 新建歌单」，点它 logcat 有 `new playlist: the entry row was pressed` 并打开 `新建歌单` 页 | `m2c-playlists-entry.png`、`m2c-new-playlist-page.png` |
+| **空名字不建脏数据** | 通过：不填名字按「创建歌单」→ 界面出现「先给歌单起个名字」，fixture 没有任何请求；logcat `name length 0` | `m2c-new-playlist-unnamed.png` |
+| **按钮真的能点** | 通过：`adb shell input text m2test4` 后**按按钮**（不是键盘回车）→ `createPlaylist.view -> 200` + `getPlaylists.view -> 200`，列表立刻出现 `m2test4 · 1 首`（把正在播放的那首一起建进去） | `m2c-playlist-created.png`、§1 |
+| 单元测试 | `sleeve-core::sort` 7 项（中英混排、码点与读法相反、数字与符号、重音、空格、空标题不丢、同键稳定） | `cargo test --workspace` 182 项 |
+
+**这一轮的环境事实**：PCW 重启后 `adb reverse tcp:4533 tcp:4533` 被接受但数据不通（app 在
+`127.0.0.1:4533` 上拿不到任何东西），fixture 改绑 `0.0.0.0:4533` 并用 PCW 的局域网地址
+`192.168.31.235:4533`（§0）。
+
+**仍未做 / 未验证**：旧的 ＋ 药丸为什么点不动没有查到根因（改版后它不存在了，同一份布局规则
+下新的整行按钮与全宽按钮都能点）；在设置页换服务器后（`测试连接` 通过、`已连接` 显示）这一次
+会话里曲库列表没有换掉，要 `am force-stop` 重开才读到新服务器的库（本轮只记录，未查未修）；
+真实服务上没有创建歌单（避免改用户数据，创建流程只走 fixture）；`新建歌单` 页的返回箭头与
+「取消」没有逐个点过（用的是按钮建成后的自动返回）。
