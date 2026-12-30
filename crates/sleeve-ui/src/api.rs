@@ -55,9 +55,15 @@ impl Api {
         Self { target, wire }
     }
 
-    /// Where a track's audio streams from.
+    /// Where a track's audio streams from: the MP3 mirror.
     pub fn stream_url(&self, song_id: &str) -> String {
         self.target.stream_url(song_id)
+    }
+
+    /// The key the audio is cached under on the phone: the track and the
+    /// format, never the URL (which carries the credentials).
+    pub fn cache_key(&self, song_id: &str) -> String {
+        self.target.cache_key(song_id)
     }
 
     /// Where a cover is, scaled to `size`, when the server listed one.

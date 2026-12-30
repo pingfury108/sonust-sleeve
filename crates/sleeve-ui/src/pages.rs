@@ -1556,6 +1556,10 @@ pub fn settings(state: AppState) -> impl IntoElement {
         let state = state.clone();
         move || state.save_settings()
     };
+    let clear = {
+        let state = state.clone();
+        move || state.clear_cache()
+    };
 
     view()
         .flex_1()
@@ -1756,9 +1760,70 @@ pub fn settings(state: AppState) -> impl IntoElement {
                                         }),
                                     ),
                             ),
+                    )
+                    // The audio kept on the phone: what makes a weak network
+                    // survivable, and the one place to ask for the space back.
+                    // A size and a button — an amount, not how the player
+                    // works, so it stays here with the rest of the settings
+                    // and never appears on the main screens.
+                    .child(
+                        view()
+                            .flex_col()
+                            .mt(px(34.0))
+                            .child(view().h(px(1.0)).w_full().bg(move || sleeve().hair))
+                            .child(
+                                text("放过的曲目会留在手机上，弱网或断网时接着放。")
+                                    .pt_4()
+                                    .pb_3()
+                                    .text_size(px(12.0))
+                                    .text_color(move || sleeve().muted),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(when(
+                                        {
+                                            let state = state.clone();
+                                            move || state.cache_bytes().is_some()
+                                        },
+                                        {
+                                            let state = state.clone();
+                                            move || {
+                                                text({
+                                                    let state = state.clone();
+                                                    move || {
+                                                        cache_size(state.cache_bytes().unwrap_or(0))
+                                                    }
+                                                })
+                                                .text_size(px(13.0))
+                                                .text_color(move || sleeve().muted)
+                                            }
+                                        },
+                                    ))
+                                    .child(ghost_pill("清除缓存", clear))
+                                    .child(when(
+                                        {
+                                            let state = state.clone();
+                                            move || state.cache_bytes() == Some(0)
+                                        },
+                                        move || {
+                                            text("已清空")
+                                                .text_size(px(13.0))
+                                                .text_color(move || sleeve().muted)
+                                        },
+                                    )),
+                            ),
                     ),
             ),
         )
+}
+
+/// A cache size as a listener reads it: megabytes, one decimal.
+fn cache_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    format!("已缓存 {:.1} MB", bytes as f64 / MIB)
 }
 
 // ── 专辑 ──────────────────────────────────────────────────────────────────

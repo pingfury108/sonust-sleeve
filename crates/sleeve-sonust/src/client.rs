@@ -135,9 +135,15 @@ impl<T: Transport> Client<T> {
             .and_then(|body| parse::song(&body))
     }
 
-    /// The URL of a track's audio.
+    /// The URL of a track's audio: the MP3 mirror.
     pub fn stream_url(&self, song_id: &str) -> String {
         self.target.stream_url(song_id)
+    }
+
+    /// The key a track's audio is cached under on the phone; see
+    /// [`Target::cache_key`].
+    pub fn cache_key(&self, song_id: &str) -> String {
+        self.target.cache_key(song_id)
     }
 
     /// The URL of a cover, scaled to `size`.

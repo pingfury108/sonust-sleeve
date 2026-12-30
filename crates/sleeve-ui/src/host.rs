@@ -93,14 +93,72 @@ fn kept(answer: Option<&JsonValue>) -> bool {
     })
 }
 
+/// The revision of the disk cache's calls.
+pub const CACHE_PROTOCOL: i64 = 1;
+
+/// How much audio the host has cached, in bytes and in entries. `None` where
+/// there is no host to ask (the plain nsh runtime, a desktop).
+pub async fn cache_stats() -> Option<CacheStats> {
+    let answer = host_call("cache.stats", json!({ "v": CACHE_PROTOCOL }))
+        .await
+        .ok()?;
+    stats_of(&answer)
+}
+
+/// Empties the host's disk cache. Whether it was emptied; `false` where there
+/// is no host.
+pub async fn cache_clear() -> bool {
+    let answer = host_call("cache.clear", json!({ "v": CACHE_PROTOCOL }))
+        .await
+        .ok();
+    answer.is_some_and(|answer| {
+        answer.get("v").and_then(JsonValue::as_i64).unwrap_or(0) == CACHE_PROTOCOL
+            && answer
+                .get("ok")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+    })
+}
+
+/// What the host's cache holds: the audio already on the phone, which is what
+/// makes a weak network or no network at all survivable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheStats {
+    /// How many bytes of audio are on disk.
+    pub bytes: u64,
+    /// How many entries (tracks, or parts of tracks) they are in.
+    pub entries: u64,
+}
+
+/// Reads a `cache.stats` (or `cache.clear`) answer.
+pub fn stats_of(answer: &JsonValue) -> Option<CacheStats> {
+    if answer.get("v").and_then(JsonValue::as_i64).unwrap_or(0) != CACHE_PROTOCOL {
+        return None;
+    }
+    Some(CacheStats {
+        bytes: answer.get("bytes").and_then(JsonValue::as_u64).unwrap_or(0),
+        entries: answer
+            .get("entries")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+    })
+}
+
 /// One track of the plan: everything the host needs to play it and to show it
 /// in the system's media controls, and everything the app needs to rebuild
 /// its queue from the host after it was killed and launched again.
-pub fn track_json(track: &Track, url: &str, art: Option<&str>) -> JsonValue {
+///
+/// `ck` is the key the host's disk cache keeps this track's audio under. It
+/// is made by [`sleeve_sonust::Target::cache_key`] — the track's id and the
+/// format, with a hash of which library it came from — and is **not** derived
+/// from `url`, which carries the credentials: a cache index full of stream
+/// URLs would be the listener's API key written to disk in the clear.
+pub fn track_json(track: &Track, url: &str, art: Option<&str>, ck: Option<&str>) -> JsonValue {
     json!({
         "id": track.id.0,
         "url": url,
         "art": art,
+        "ck": ck,
         "title": track.title,
         "artist": track.artist,
         "album": track.album,
@@ -335,24 +393,47 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_answer_is_read_only_at_this_revision() {
+        let stats = stats_of(&json!({ "v": CACHE_PROTOCOL, "bytes": 9_005_564, "entries": 2 }))
+            .expect("a cache answer");
+        assert_eq!(stats.bytes, 9_005_564);
+        assert_eq!(stats.entries, 2);
+
+        // An empty cache says so with zeros, not with silence.
+        let empty = stats_of(&json!({ "v": CACHE_PROTOCOL, "bytes": 0, "entries": 0 })).unwrap();
+        assert_eq!(empty, CacheStats::default());
+
+        // A host of another revision is not read.
+        assert!(stats_of(&json!({ "v": 2, "bytes": 1 })).is_none());
+    }
+
+    #[test]
     fn a_track_makes_the_round_trip_through_the_host() {
         let original = track("tr-7");
         let json = track_json(
             &original,
             "http://10.0.0.2:4533/rest/stream.view?id=tr-7",
             Some("http://10.0.0.2:4533/rest/getCoverArt.view?id=al-1"),
+            Some("sleeve:v1:0123456789abcdef:tr-7:mp3"),
         );
         assert_eq!(json["url"], "http://10.0.0.2:4533/rest/stream.view?id=tr-7");
         assert_eq!(json["durationMs"], 249_000);
+        // The cache key is its own field and carries nothing from the URL.
+        assert_eq!(json["ck"], "sleeve:v1:0123456789abcdef:tr-7:mp3");
         assert_eq!(track_of(&json).as_ref(), Some(&original));
 
-        // A row with no id is no track.
+        // A row with no id is no track. A track that was persisted and came
+        // back has no cache key: the app rebuilds it from the connection.
         assert_eq!(track_of(&json!({ "title": "no id" })), None);
+        assert_eq!(
+            track_of(&track_json(&original, "", None, None)).as_ref(),
+            Some(&original)
+        );
     }
 
     #[test]
     fn a_plan_sends_its_items_only_when_the_queue_changed() {
-        let items = vec![track_json(&track("tr-1"), "http://h/s?id=1", None)];
+        let items = vec![track_json(&track("tr-1"), "http://h/s?id=1", None, None)];
         let full = plan(4, Some(&items), 0, Repeat::All, true, true, None);
         assert_eq!(full["v"], PROTOCOL);
         assert_eq!(full["rev"], 4);
@@ -400,8 +481,8 @@ mod tests {
             "v": PROTOCOL,
             "rev": 9,
             "items": [
-                track_json(&track("tr-2"), "http://h/s?id=2", None),
-                track_json(&track("tr-5"), "http://h/s?id=5", None),
+                track_json(&track("tr-2"), "http://h/s?id=2", None, None),
+                track_json(&track("tr-5"), "http://h/s?id=5", None, None),
             ],
             "cursor": 1,
             "repeat": "one",

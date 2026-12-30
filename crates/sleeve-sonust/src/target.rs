@@ -10,6 +10,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::md5;
 
+/// What Sleeve asks the server for when it streams a track.
+///
+/// Sonust keeps an MP3 mirror beside the original upload, and `format=mp3`
+/// asks for it. It matters on a phone: the original is often a lossless file
+/// tens of megabytes long (measured on a real server: a 150 MB FLAC where the
+/// MP3 mirror is 9 MB), which neither a weak network nor a phone's cache can
+/// carry. The bitrate is deliberately **not** pinned with `maxBitRate`: the
+/// server we tested ignores it outright and answers with the same file
+/// anyway, so asking would be a promise Sleeve does not keep.
+///
+/// A server without a mirror may still answer with the original — the player
+/// reads whatever comes back and does not assume the content type.
+pub const STREAM_FORMAT: &str = "mp3";
+
+/// The revision of the cache key scheme below. Part of every key, so a key
+/// made by an older Sleeve is never read as this one's.
+pub const CACHE_REVISION: &str = "v1";
+
 /// How Sleeve proves who it is.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Secret {
@@ -99,9 +117,40 @@ impl Target {
         format!("{}/rest/{endpoint}.view?{query}", self.server)
     }
 
-    /// The URL of a track's audio stream.
+    /// The URL of a track's audio stream: the MP3 mirror
+    /// ([`STREAM_FORMAT`]), never a bitrate cap.
     pub fn stream_url(&self, song_id: &str) -> String {
-        self.api_url("stream", &[("id", song_id)])
+        self.api_url("stream", &[("id", song_id), ("format", STREAM_FORMAT)])
+    }
+
+    /// The key a track's audio is cached under on the phone.
+    ///
+    /// It is made of the cache revision, a scope for *which* library this is
+    /// ([`Self::cache_scope`]), the track's id and the format asked for — and
+    /// nothing else. In particular it is **not** the stream URL: that URL
+    /// carries the listener's API key (or token and salt), and a cache index
+    /// full of them would be the credential in a second place, in the clear.
+    /// The key is stable for as long as the server, the user, the track and
+    /// the format are.
+    pub fn cache_key(&self, song_id: &str) -> String {
+        format!(
+            "sleeve:{CACHE_REVISION}:{}:{song_id}:{STREAM_FORMAT}",
+            self.cache_scope()
+        )
+    }
+
+    /// Which library a cache entry belongs to, as a hash: the server and the
+    /// user that made it, and nothing that would be news to someone reading
+    /// the cache directory.
+    ///
+    /// It is here so a phone that has talked to two servers (a fixture on the
+    /// desk, a real one at home — both using `tr-1`, `tr-2`, …) does not serve
+    /// one server's audio under the other's track ids.
+    pub fn cache_scope(&self) -> String {
+        format!(
+            "{:016x}",
+            fnv1a(format!("{}\n{}", self.server, self.user).as_bytes())
+        )
     }
 
     /// The URL of cover `cover_id`, scaled to `size` pixels, or `None` when
@@ -149,6 +198,17 @@ pub fn encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// FNV-1a, 64-bit: a hash with no dependencies and no pretence of secrecy —
+/// it only has to keep two libraries apart in a cache directory.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn push(query: &mut String, key: &str, value: &str) {
@@ -278,6 +338,86 @@ mod tests {
         assert_eq!(param(&params, "size"), Some("300"));
         assert!(target.cover_url(None, 300).is_none());
         assert!(target.cover_url(Some(""), 300).is_none());
+    }
+
+    #[test]
+    fn a_stream_asks_for_the_mp3_mirror_and_never_caps_the_bitrate() {
+        for target in [
+            Target::new("http://h:4533", "admin", Secret::ApiKey("k".to_owned())),
+            Target::new(
+                "https://st.example.com",
+                "admin",
+                Secret::Password("s3cret".to_owned()),
+            ),
+        ] {
+            let url = target.stream_url("tr-33");
+            let params = query_of(&url);
+            assert_eq!(param(&params, "format"), Some("mp3"), "{url}");
+            // The server we measured ignores a bitrate cap and answers with the
+            // same file, so Sleeve does not ask for one.
+            assert_eq!(param(&params, "maxBitRate"), None, "{url}");
+            assert_eq!(param(&params, "estimateContentLength"), None);
+            assert!(url.starts_with(target.server()), "{url}");
+            assert!(url.contains("/rest/stream.view?"), "{url}");
+        }
+        // Both schemes are still spoken: nothing here forces https.
+        assert!(
+            Target::new(
+                "http://10.0.0.2:4533",
+                "admin",
+                Secret::ApiKey("k".to_owned())
+            )
+            .stream_url("tr-1")
+            .starts_with("http://10.0.0.2:4533/")
+        );
+        assert!(
+            Target::new("https://h", "admin", Secret::ApiKey("k".to_owned()))
+                .stream_url("tr-1")
+                .starts_with("https://h/")
+        );
+    }
+
+    #[test]
+    fn a_cache_key_names_the_track_and_the_format_and_no_credential() {
+        let target = Target::new(
+            "https://st.example.com",
+            "listener",
+            Secret::ApiKey("super-secret-key".to_owned()),
+        );
+        let key = target.cache_key("tr-33");
+        assert_eq!(
+            key,
+            format!("sleeve:v1:{}:tr-33:mp3", target.cache_scope()),
+            "{key}"
+        );
+        // Stable: the same track on the same library is one cache entry.
+        assert_eq!(key, target.cache_key("tr-33"));
+        assert_ne!(key, target.cache_key("tr-34"));
+
+        // Nothing that would matter to someone reading the cache directory:
+        // no key, no server, no user. The scope is a hash and the rest is the
+        // track's id and the format.
+        assert!(!key.contains("super-secret-key"), "{key}");
+        assert!(!key.contains("st.example.com"), "{key}");
+        assert!(!key.contains("listener"), "{key}");
+        assert!(!key.contains("://"), "{key}");
+        assert!(!key.contains('/'), "{key}");
+        assert!(!key.contains('?'), "{key}");
+
+        // Two libraries that both number their tracks tr-1 do not share a
+        // cache entry.
+        let other_server = Target::new(
+            "http://127.0.0.1:4533",
+            "listener",
+            Secret::ApiKey("super-secret-key".to_owned()),
+        );
+        assert_ne!(target.cache_key("tr-1"), other_server.cache_key("tr-1"));
+        let other_user = Target::new(
+            "https://st.example.com",
+            "someone-else",
+            Secret::ApiKey("super-secret-key".to_owned()),
+        );
+        assert_ne!(target.cache_key("tr-1"), other_user.cache_key("tr-1"));
     }
 
     #[test]

@@ -13,7 +13,15 @@
     },
     "audio": true,
     "mediaSession": true,
-    "host": ["player.hello", "player.sync", "vault.load", "vault.save", "vault.clear"]
+    "host": [
+      "player.hello",
+      "player.sync",
+      "vault.load",
+      "vault.save",
+      "vault.clear",
+      "cache.stats",
+      "cache.clear"
+    ]
   },
   "android": {
     "usesCleartextTraffic": true

@@ -350,6 +350,9 @@ struct Inner {
     /// Whether the "clear the saved connection" button is waiting for a second
     /// press, so one tap on a settings page cannot forget the server.
     confirming_clear: Signal<bool>,
+    /// How many bytes of audio the host has on disk, once it said: the
+    /// settings page's one line about the cache, and nowhere else.
+    cache_bytes: Signal<Option<u64>>,
 }
 
 impl AppState {
@@ -392,6 +395,7 @@ impl AppState {
                 testing: signal(false),
                 test_result: signal(None),
                 confirming_clear: signal(false),
+                cache_bytes: signal(None),
             }),
         };
         // The host is what holds the credentials and the queue, and it can
@@ -573,7 +577,47 @@ impl AppState {
 
     /// Shows `route`.
     pub fn set_route(&self, route: Route) {
+        let asking = route == Route::Settings;
         self.inner.route.set(route);
+        if asking {
+            // The cache line is about this moment, not about the start of the
+            // process: ask again each time the page is opened.
+            self.refresh_cache();
+        }
+    }
+
+    // ── the host's disk cache ─────────────────────────────────────────────
+
+    /// Asks the Android host how much audio is cached on disk. Nothing where
+    /// there is no host (nsh's own player keeps no cache).
+    pub fn refresh_cache(&self) {
+        if nsh_core::element::try_os().is_none() {
+            return;
+        }
+        let state = self.clone();
+        app_task(async move {
+            if let Some(stats) = host::cache_stats().await {
+                state.inner.cache_bytes.set(Some(stats.bytes));
+            }
+        });
+    }
+
+    /// How many bytes of audio the host has cached, once it has said.
+    pub fn cache_bytes(&self) -> Option<u64> {
+        self.inner.cache_bytes.get()
+    }
+
+    /// Empties the host's cache: the next play fetches from the server again.
+    pub fn clear_cache(&self) {
+        if nsh_core::element::try_os().is_none() {
+            return;
+        }
+        let state = self.clone();
+        app_task(async move {
+            if host::cache_clear().await {
+                state.inner.cache_bytes.set(Some(0));
+            }
+        });
     }
 
     /// The library group showing.
@@ -1707,7 +1751,10 @@ impl AppState {
                     let art = api
                         .as_ref()
                         .and_then(|api| api.cover_url(track.cover_id.as_deref(), 512));
-                    host::track_json(track, &url, art.as_deref())
+                    // The disk cache's key for this track: from the track and
+                    // the format, never from the URL that carries the key.
+                    let ck = api.as_ref().map(|api| api.cache_key(track.id.as_str()));
+                    host::track_json(track, &url, art.as_deref(), ck.as_deref())
                 })
                 .collect()
         });

@@ -34,6 +34,7 @@ public final class MainActivity extends Activity {
         setContentView(view);
         PlayerBridge.attach(this, view);
         VaultBridge.attach(view);
+        CacheBridge.attach(view);
         view.runRustApp("nsh");
         askForNotifications();
     }

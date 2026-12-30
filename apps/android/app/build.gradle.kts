@@ -55,6 +55,10 @@ dependencies {
     // in the background.
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-session:1.8.0")
+    // The audio kept on the phone: SimpleCache, the data source that reads
+    // through it, the prefetcher, and the index that remembers what is where.
+    implementation("androidx.media3:media3-datasource:1.8.0")
+    implementation("androidx.media3:media3-database:1.8.0")
     // @Nullable on the service's API, as Media3 declares it.
     implementation("androidx.annotation:annotation:1.9.1")
 }

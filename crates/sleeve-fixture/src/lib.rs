@@ -1456,6 +1456,21 @@ mod tests {
     }
 
     #[test]
+    fn a_server_without_a_mirror_answers_the_same_audio_when_asked_for_mp3() {
+        // Sleeve always asks for the MP3 mirror. The fixture is a server with
+        // no mirror: it answers with what it has and says what it is, and the
+        // client takes the response as it comes rather than trusting the ask.
+        let fixture = Fixture::new(Config::default());
+        let audio = media::wav(1);
+        let mut query = signed(&fixture, &[("id", "tr-1"), ("format", "mp3")]);
+        query.insert("__range".to_owned(), "bytes=0-43".to_owned());
+        let response = stream_response(&fixture, &query, &audio, "");
+        assert_eq!(response.status, 206);
+        assert_eq!(response.content_type, "audio/wav");
+        assert_eq!(&response.body[..4], b"RIFF");
+    }
+
+    #[test]
     fn a_range_field_in_the_head_seeks_within_the_track() {
         let fixture = Fixture::new(Config::default());
         let user = fixture.config.user.clone();

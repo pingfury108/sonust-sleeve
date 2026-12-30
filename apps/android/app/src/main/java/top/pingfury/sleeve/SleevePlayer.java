@@ -15,7 +15,9 @@ import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.datasource.DataSourceBitmapLoader;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.CacheBitmapLoader;
 import androidx.media3.session.MediaSession;
 
@@ -88,8 +90,31 @@ final class SleevePlayer implements Player.Listener {
     /** How long a persisted snapshot is worth coming back to. */
     private static final long PERSIST_FRESH_MS = 7L * 24 * 60 * 60 * 1000;
 
+    /**
+     * How much of the track playing is kept ahead of the playhead: at least
+     * {@link #MIN_BUFFER_MS} and at most {@link #MAX_BUFFER_MS}. The phone this
+     * was measured on fetched about 180 KB/s from a real server — around 4.5
+     * seconds of a 320 kbps file per second of audio — so a few seconds of
+     * buffer (Media3's default) runs dry on the first hiccup, while half a
+     * minute rides one out. {@link #BUFFER_FOR_PLAYBACK_MS} is deliberately
+     * short: one tap of the play button should sound, not wait for a buffer.
+     */
+    private static final int MIN_BUFFER_MS = 30_000;
+    private static final int MAX_BUFFER_MS = 120_000;
+    private static final int BUFFER_FOR_PLAYBACK_MS = 2_500;
+    private static final int BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 5_000;
+
+    /**
+     * How far ahead the track playing must be buffered before the next one is
+     * fetched into the cache. Below this, the network is the playing track's.
+     */
+    private static final long SPARE_AHEAD_MS = 20_000;
+
+    private final PlaybackCache audio;
+
     private SleevePlayer(Context context) {
         this.context = context.getApplicationContext();
+        this.audio = PlaybackCache.get(this.context);
 
         AudioAttributes audioAttributes = new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -99,6 +124,18 @@ final class SleevePlayer implements Player.Listener {
                 .setAudioAttributes(audioAttributes, /* handleAudioFocus */ true)
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
+                // Every stream the player opens goes through the disk cache
+                // first: what was played once is played again from the phone.
+                .setMediaSourceFactory(
+                        new DefaultMediaSourceFactory(this.audio.dataSourceFactory()))
+                .setLoadControl(new DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(
+                                MIN_BUFFER_MS,
+                                MAX_BUFFER_MS,
+                                BUFFER_FOR_PLAYBACK_MS,
+                                BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .build())
                 .build();
         this.player.setShuffleModeEnabled(false);
         this.player.addListener(this);
@@ -149,6 +186,7 @@ final class SleevePlayer implements Player.Listener {
             playing = false;
             player.clearMediaItems();
             player.stop();
+            audio.stopPrefetch();
             forgetSnapshot();
             publish();
             return;
@@ -202,6 +240,10 @@ final class SleevePlayer implements Player.Listener {
             }
             String url = item.optString("url", "");
             String art = item.optString("art", "");
+            // The key this track's audio is cached under. The app made it from
+            // the track and the format; it is not the URL, which carries the
+            // credentials — and the cache keeps its keys in file names.
+            String key = item.optString("ck", "");
             MediaMetadata.Builder metadata = new MediaMetadata.Builder()
                     .setTitle(item.optString("title", ""))
                     .setArtist(item.optString("artist", ""))
@@ -209,13 +251,49 @@ final class SleevePlayer implements Player.Listener {
             if (!art.isEmpty()) {
                 metadata.setArtworkUri(Uri.parse(art));
             }
-            list.add(new MediaItem.Builder()
+            MediaItem.Builder media = new MediaItem.Builder()
                     .setMediaId(item.optString("id", ""))
                     .setUri(url)
-                    .setMediaMetadata(metadata.build())
-                    .build());
+                    .setMediaMetadata(metadata.build());
+            if (!key.isEmpty()) {
+                media.setCustomCacheKey(key);
+            }
+            list.add(media.build());
         }
         return list;
+    }
+
+    /**
+     * Fetches the beginning of the next track into the cache while this one
+     * plays, so pressing "next" on a weak network starts at once instead of
+     * waiting for the server.
+     *
+     * <p>It waits until the track playing is buffered far enough ahead
+     * ({@link #SPARE_AHEAD_MS}) that the network can spare the bandwidth, and
+     * it is capped at {@link PlaybackCache#PREFETCH_BYTES}. A prefetch never
+     * touches playback: whatever goes wrong is the cache's to swallow.
+     */
+    private void prefetchNext() {
+        int next = player.getCurrentMediaItemIndex() + 1;
+        if (next >= items.length()) {
+            if (!"all".equals(repeat) || items.length() == 0) {
+                audio.stopPrefetch();
+                return;
+            }
+            next = 0;
+        }
+        JSONObject item = items.optJSONObject(next);
+        if (item == null) {
+            audio.stopPrefetch();
+            return;
+        }
+        audio.prefetch(item.optString("ck", ""), item.optString("url", ""), this::canSpare);
+    }
+
+    /** Whether the track playing now is buffered far enough to spare the bandwidth. */
+    private boolean canSpare() {
+        return player.getPlaybackState() == Player.STATE_READY
+                && player.getTotalBufferedDuration() >= SPARE_AHEAD_MS;
     }
 
     /** What the system's controls know: the track, and where playback is. */
@@ -230,6 +308,10 @@ final class SleevePlayer implements Player.Listener {
                 Player.EVENT_TIMELINE_CHANGED)) {
             publish();
             persistThrottled();
+        }
+        // A new track is next: fetch its beginning while this one plays.
+        if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_TIMELINE_CHANGED)) {
+            prefetchNext();
         }
     }
 
@@ -494,6 +576,7 @@ final class SleevePlayer implements Player.Listener {
         main.removeCallbacksAndMessages(null);
         polling = false;
         ticking = false;
+        audio.stopPrefetch();
         player.removeListener(this);
         session.release();
         player.release();
